@@ -10,6 +10,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import java.util.concurrent.atomic.AtomicLong
 import java.net.Socket
+import java.net.InetAddress
 import java.net.SocketTimeoutException
 
 /**
@@ -23,6 +24,15 @@ class RelayEngine(
     /** 流量计量回调（字节增量），(up, down)；由引擎层注入以统计实时速率。 */
     private val onTraffic: (up: Long, down: Long) -> Unit = { _, _ -> },
 ) {
+
+    private val pushTunnels = PushTunnelBudget()
+
+    internal suspend fun withTunnelIdle(host: String?, port: Int, peer: InetAddress, baseMs: Int,
+                                        enabled: Boolean, forward: suspend (Int) -> Unit) {
+        val lease = if (enabled && baseMs in 1 until PushTunnelBudget.QUIET_MS && PushTunnelBudget.supports(host, port))
+            pushTunnels.acquire(peer) else null
+        lease.use { forward(if (it != null) PushTunnelBudget.QUIET_MS else baseMs) }
+    }
 
     /**
      * 阻塞式双向转发；在 IO dispatcher 的协程内调用。
@@ -38,9 +48,10 @@ class RelayEngine(
         host: String? = null,
         trace: RequestTrace? = null,
         initialClientBytes: ByteArray = ByteArray(0),
+        quietIdleMillis: Int = idleMillis,
     ) {
         val evidence = RelayCloseEvidence()
-        val idle = RelayIdleClock(idleMillis)
+        val idle = RelayIdleClock(idleMillis, quietIdleMillis)
         val up = AtomicLong(); val down = AtomicLong()
         val progress = RelayProgressMonitor()
         var clientStreams: DuplexSocketStreams? = null
@@ -66,7 +77,9 @@ class RelayEngine(
                 // A suspended timer uses no dedicated thread and is cancelled with the relay.
                 val idleWatch = if (idleMillis > 0 || trace != null) launch(Dispatchers.Default) {
                     while (isActive) {
-                        delay(if (trace == null) idle.remainingMs() else minOf(idle.remainingMs(), 30_000L))
+                        // A quiet tunnel can become half-closed or backpressured while the timer sleeps.
+                        val check = if (idleMillis > 0) idleMillis.toLong() else Long.MAX_VALUE
+                        delay(minOf(idle.remainingMs(), check, if (trace == null) Long.MAX_VALUE else 30_000L))
                         if (cancelled()) break
                         if (idle.claimTimeout()) { evidence.terminate("idle"); closeAll(); break }
                         if (trace != null) runCatching {
@@ -144,14 +157,15 @@ class RelayEngine(
                     else continue // Other direction is active; this read timeout is not whole-flow idle.
                     closeAll(); break       // 空闲超时 → 拆除整条连接
                 }
-                if (n < 0) {                 // EOF：半关闭对端写端
+                if (n < 0) {
+                    idle.halfClosed() // A half-closed tunnel resumes the normal drain deadline.
                     evidence.observedEof(fromSide)
                     runCatching { to.shutdownOutput() }.onFailure { evidence.cleanupFailure("shutdownOutput", toSide, it) }
                     break
                 }
                 operation = "write"; side = toSide
-                output.write(buf, 0, n)
-                output.flush()
+                idle.beginWrite()
+                try { output.write(buf, 0, n); output.flush() } finally { idle.endWrite() }
                 operation = "accounting"
                 onBytes(n.toLong())
             }

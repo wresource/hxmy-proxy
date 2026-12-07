@@ -20,23 +20,23 @@ import javax.inject.Singleton
  * 正是这张统计表最要区分的东西。
  *
  * 默认路由的分类结果缓存 [CACHE_MS]：首屏几十个域名同时建连会连着问几十次 binder，而默认网络
- * 在一秒内不会变。绑定了具体 network 的不缓存（句柄本身就精确，且量少）。
+ * 很少在一秒内变化。已绑定的 Network 优先使用现有回调跟踪的实际句柄。
  */
 @Singleton
-class EgressClassifier @Inject constructor(@ApplicationContext context: Context) {
+class EgressClassifier @Inject constructor(@ApplicationContext context: Context, private val networks: UnderlyingNetworkProvider) {
 
     private val cm = context.getSystemService(ConnectivityManager::class.java)
 
-    @Volatile private var cachedDefault: EgressKind = EgressKind.OTHER
-    @Volatile private var cachedAt = 0L
+    private data class DefaultSample(val kind: EgressKind, val atNs: Long)
+    @Volatile private var lastDefault: DefaultSample? = null
 
     fun classify(network: Network?): EgressKind {
-        if (network != null) return of(cm?.getNetworkCapabilities(network))
-        val now = System.currentTimeMillis()
-        if (now - cachedAt < CACHE_MS) return cachedDefault
-        val kind = of(runCatching { cm?.getNetworkCapabilities(cm.activeNetwork) }.getOrNull())
-        cachedDefault = kind
-        cachedAt = now
+        if (network != null) return networks.observedEgressKind(network) ?: of(cm?.getNetworkCapabilities(network))
+        val now = android.os.SystemClock.elapsedRealtimeNanos()
+        lastDefault?.let { if (now - it.atNs < CACHE_MS * 1_000_000L) return it.kind }
+        val active = cm?.activeNetwork
+        val kind = active?.let { networks.observedEgressKind(it) ?: of(cm?.getNetworkCapabilities(it)) } ?: EgressKind.OTHER
+        lastDefault = DefaultSample(kind, now)
         return kind
     }
 

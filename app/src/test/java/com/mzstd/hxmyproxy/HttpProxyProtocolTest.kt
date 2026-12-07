@@ -25,6 +25,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import org.junit.After
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -53,6 +54,20 @@ class HttpProxyProtocolTest {
     }
 
     // ---- CONNECT / 请求行边界 ----
+
+    @Test(timeout = 15000) fun connectForwardsCoalescedPayloadExactlyOnceBeforeEofOnBothRelays() {
+        val origin = res.keep(ProxyTestKit.startEcho())
+        val payload = ByteArray(12_289) { (it % 251).toByte() }
+        val headers = "CONNECT 127.0.0.1:${origin.localPort} HTTP/1.1\r\nHost: test\r\n\r\n".toByteArray()
+        for (nio in listOf(false, true)) {
+            connect(proxy(connector = testConnector(allowAll), useNio = nio)).use { socket ->
+                socket.getOutputStream().write(headers + payload)
+                socket.shutdownOutput()
+                assertEquals(200, ProxyTestKit.readHead(socket.getInputStream()).status)
+                assertArrayEquals(payload, socket.getInputStream().readBytes())
+            }
+        }
+    }
 
     @Test(timeout=15000) fun clientAllDirectOverridesHostRulesForHttpAndConnectAndRestoresThem() {
         val engine=RuleEngine().apply { update(RuleEngine.Snapshot(userReject=RuleMatcher().apply { add("blocked.example") })) }

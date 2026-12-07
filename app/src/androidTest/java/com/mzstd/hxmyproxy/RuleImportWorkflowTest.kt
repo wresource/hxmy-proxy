@@ -20,6 +20,31 @@ class RuleImportWorkflowTest {
     private val settings get() = SettingsRepository(context)
     private fun importer(repo: SettingsRepository) = RuleImportRepository(context, RuleLibraryRepository(context, repo))
 
+    @Test fun ipv6AddressesPrefixesAndRangesSurviveTxtCommitAndMatchBoundaries() = runBlocking {
+        val repo = settings
+        val original = repo.settings.first()
+        val io = importer(repo)
+        try {
+            repo.update { ProxySettings() }
+            val text = listOf("2001:db8:1::42", "2001:db8:2::/64",
+                "2001:db8:3::10-2001:db8:3::1f", "2001:db8:4::10 2001:db8:4::1f", "220.160.0.0/11").joinToString("\n")
+            val job = io.read("dual-stack.txt", { text.byteInputStream() })
+            assertEquals(5, job.valid)
+            assertEquals(0, job.invalid)
+            val saved = io.commit(job, RuleImportRepository.Destination(name = "dual stack", action = RuleAction.DIRECT))
+            assertEquals(5, saved.saved)
+            val engine = RuleEngine()
+            assertTrue(RuleRepository(context, engine).rebuild(SettingsRepository(context).settings.first()))
+            for (ip in listOf("2001:db8:1::42", "2001:db8:2::", "2001:db8:2:0:ffff:ffff:ffff:ffff",
+                "2001:db8:3::10", "2001:db8:3::1f", "2001:db8:4::10", "2001:db8:4::1f", "220.181.174.33")) {
+                assertEquals(ip, RuleAction.DIRECT, engine.decide(ip))
+            }
+            for (ip in listOf("2001:db8:1::41", "2001:db8:2:1::", "2001:db8:3::20", "2001:db8:4::f", "220.192.0.1")) {
+                assertEquals(ip, RuleAction.PROXY, engine.decide(ip))
+            }
+        } finally { repo.update { original } }
+    }
+
     @Test fun largeFileCommitAndUndoAreAtomicAndDuplicateSubmissionIsIdempotent() = runBlocking {
         val repo = settings; val original = repo.settings.first(); val io = importer(repo)
         try {
@@ -50,6 +75,19 @@ class RuleImportWorkflowTest {
             val engine = RuleEngine(); assertTrue(RuleRepository(context, engine).rebuild(first))
             val target = IpRange.ofRule(first.userRuleSets.single().domains.first())!!.value.substringBefore('-')
             assertEquals(RuleAction.REJECT, engine.decide(target))
+            if (args.getString("ruleInputSha256") == "3a6b1924dc028128ff5ee940c5c67bd3fd4a3e082a63a11391797a24a0e61dc9") {
+                val ip = "220.181.174.33"
+                val store = RuleContentStore.get(context)
+                val ref = requireNotNull(RuleContentStore.reference(first.userRuleSets.single().domains))
+                val search = store.query(ref, ip)
+                val covering = store.overlapping(ref, ip).map { it.value }
+                assertEquals(listOf("220.160.0.0/11"), covering)
+                assertEquals(RuleAction.REJECT, engine.decide(ip))
+                // The list's search semantics may evolve independently of routing.
+                File(context.filesDir, "chnroute-lookup.json").writeText(org.json.JSONObject()
+                    .put("address", ip).put("storedRules", ref.size).put("searchResults", search.total)
+                    .put("covering", org.json.JSONArray(covering)).put("applied", engine.decide(ip).name).toString())
+            }
             assertTrue(repo.revertLibraryChange(saved.undoId!!)); assertTrue(repo.settings.first().userRuleSets.isEmpty())
         } finally { repo.update { original } }
     }

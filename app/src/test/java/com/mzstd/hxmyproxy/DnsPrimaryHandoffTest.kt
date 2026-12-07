@@ -18,7 +18,7 @@ import org.junit.Assert.*
 import org.junit.Test
 import java.net.InetAddress
 import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.Semaphore
+import com.mzstd.hxmyproxy.core.proxy.DnsQuerySlots
 import kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn
 
 class DnsPrimaryHandoffTest {
@@ -173,7 +173,7 @@ class DnsPrimaryHandoffTest {
         val scopeField = c.javaClass.getDeclaredField("dnsScope").apply { isAccessible = true }
         (scopeField.get(c) as CoroutineScope).cancel()
         scopeField.set(c, CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler)))
-        val slots = c.javaClass.getDeclaredField("dnsSlots").apply { isAccessible = true }.get(c) as Semaphore
+        val slots = c.javaClass.getDeclaredField("dnsSlots").apply { isAccessible = true }.get(c) as DnsQuerySlots
         val maintenance = c.javaClass.getDeclaredField("dnsPreemption").apply { isAccessible = true }.get(c) as Mutex
         val request = async { resolve(c, "mutex-handoff.example", physical) }
         var reserved = false
@@ -181,7 +181,9 @@ class DnsPrimaryHandoffTest {
             runCurrent()
             advanceTimeBy(450); runCurrent() // Rescue is already available; primary is pending.
             assertEquals(1, c.dnsStats().inflight)
-            reserved = slots.tryAcquire(11)
+            assertEquals(11, slots.availablePermits)
+            repeat(11) { assertTrue(slots.tryAcquire()) }
+            reserved = true
             assertTrue(reserved)
             maintenance.lock()
             advanceTimeBy(1050); runCurrent()
@@ -189,7 +191,7 @@ class DnsPrimaryHandoffTest {
             assertEquals(rescue, request.await())
         } finally {
             if (maintenance.isLocked) maintenance.unlock()
-            if (reserved) slots.release(11)
+            if (reserved) repeat(11) { slots.release() }
             request.cancel(); runCurrent(); c.cancelPendingDns()
         }
     }
@@ -205,7 +207,7 @@ class DnsPrimaryHandoffTest {
         val scopeField = c.javaClass.getDeclaredField("dnsScope").apply { isAccessible = true }
         (scopeField.get(c) as CoroutineScope).cancel()
         scopeField.set(c, CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler)))
-        val slots = c.javaClass.getDeclaredField("dnsSlots").apply { isAccessible = true }.get(c) as Semaphore
+        val slots = c.javaClass.getDeclaredField("dnsSlots").apply { isAccessible = true }.get(c) as DnsQuerySlots
         val maintenance = c.javaClass.getDeclaredField("dnsPreemption").apply { isAccessible = true }.get(c) as Mutex
         val old = List(4) { i -> async { resolve(c, "held-$i.example") } }
         var newcomer: Deferred<List<InetAddress>>? = null
@@ -213,7 +215,9 @@ class DnsPrimaryHandoffTest {
         try {
             runCurrent(); advanceTimeBy(1500); runCurrent()
             assertEquals(8, c.dnsStats().inflight)
-            reserved = slots.tryAcquire(3); assertTrue(reserved)
+            assertTrue(slots.availablePermits >= 3)
+            repeat(3) { assertTrue(slots.tryAcquire()) }
+            reserved = true
             maintenance.lock()
             newcomer = async { resolve(c, "cancelled-admission.example") }
             runCurrent()
@@ -224,7 +228,7 @@ class DnsPrimaryHandoffTest {
             assertEquals("a cancelled mutex waiter must not preempt unrelated primaries", 4, primaryActive.get())
         } finally {
             if (maintenance.isLocked) maintenance.unlock()
-            if (reserved) slots.release(3)
+            if (reserved) repeat(3) { slots.release() }
             newcomer?.cancel(); old.forEach { it.cancel() }; runCurrent(); c.cancelPendingDns()
         }
         assertEquals(0, primaryActive.get())

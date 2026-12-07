@@ -59,8 +59,10 @@ class UdpInteropInstrumentation : Instrumentation() {
                     .none { it.service.className == ProxyForegroundService::class.java.name } }
             }
             stop()
+            val testClientDirect = arguments.getString("clientDirect") == "true"
             val physicalAddresses = targetContext.getSystemService(ConnectivityManager::class.java).let { cm ->
-                cm.allNetworks.filter { cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == false }
+                val networks = if (testClientDirect) listOfNotNull(cm.activeNetwork) else cm.allNetworks.toList()
+                networks.filter { cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == false }
                     .flatMap { cm.getLinkProperties(it)?.linkAddresses.orEmpty() }.map { it.address }.toSet()
             }
             val iface = InterfaceScanner().scan(emptySet()).first { it.address is Inet4Address && it.address in physicalAddresses }
@@ -70,10 +72,13 @@ class UdpInteropInstrumentation : Instrumentation() {
             val socksPort = ServerSocket(port, 1, iface.address).use { ServerSocket(0, 1, iface.address).use { s -> s.localPort } }
             val testEgress = EgressNetworkChoice.valueOf(arguments.getString("egress", "VPN")!!)
             val hostDirect = arguments.getString("hostDirect") == "true"
+            val directClients = if (testClientDirect)
+                setOf(requireNotNull(iface.address.hostAddress)) else emptySet()
             val base = ProxySettings(httpEnabled = true, httpPort = port, socksEnabled = exposeSocks, socksPort = socksPort, pacEnabled = false,
                 selectedInterfaceIds = setOf(iface.id), egressChoice = testEgress,
-                egressFallback = EgressFallback.STRICT, backupDnsEnabled = false, enabledRuleGroups = emptySet(), authEnabled = servingAuth,
+                egressFallback = EgressFallback.STRICT, backupDnsEnabled = testClientDirect && ProxySettings().backupDnsEnabled, enabledRuleGroups = emptySet(), authEnabled = servingAuth,
                 directEgressChoice = if(hostDirect)DirectEgressChoice.CELLULAR else DirectEgressChoice.AUTO,
+                directClientIps = directClients,
                 userDirectRules = if(hostDirect)listOf(RuleEntry("10.0.2.2")) else emptyList())
             fun save(value: ProxySettings) = runBlocking { settings.update { value } }
             fun start(expectHttp: Boolean = true) {
@@ -110,6 +115,8 @@ class UdpInteropInstrumentation : Instrumentation() {
                             .put("session", session).put("versionCode", versionCode).put("socksPort", if (exposeSocks) socksPort else JSONObject.NULL)
                             .put("authEnabled",servingAuth)
                             .put("hostDirectRule",hostDirect).put("directEgress",base.directEgressChoice.name)
+                            .put("directClientIps", JSONArray(directClients.toList()))
+                            .put("backupDnsEnabled", base.backupDnsEnabled)
                             .put("selectedDnsServers",JSONArray(targetContext.getSystemService(ConnectivityManager::class.java).let { cm ->
                                 (entry.networks().egressNetwork()?:cm.activeNetwork)?.let{cm.getLinkProperties(it)?.dnsServers?.map{a->a.hostAddress}}.orEmpty()
                             }))

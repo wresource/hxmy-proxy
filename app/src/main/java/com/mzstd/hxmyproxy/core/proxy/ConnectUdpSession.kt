@@ -8,9 +8,10 @@ import java.util.concurrent.atomic.AtomicBoolean
 class ConnectUdpSession(private val maxFlows: Int = MAX_FLOWS, enableSocks: Boolean = false) : Closeable {
     val id: String = UUID.randomUUID().toString()
     internal val reactor = UdpCapsuleReactor()
-    internal val socksReactor: SocksUdpReactor? = try {
+    @Volatile internal var socksReactor: SocksUdpReactor? = try {
         if (enableSocks) SocksUdpReactor() else null
     } catch (failure: Throwable) { reactor.close(); throw failure }
+        private set
     private val lock = Any()
     @Volatile private var stopped = false
     @Volatile private var epoch = 0L
@@ -56,8 +57,19 @@ class ConnectUdpSession(private val maxFlows: Int = MAX_FLOWS, enableSocks: Bool
         victims.forEach { it.invalidate(reason) }
     }
 
-    override fun close() {
+    @Synchronized internal fun enableSocks() {
+        check(!isStopped)
+        if (socksReactor == null) socksReactor = SocksUdpReactor()
+    }
+
+    @Synchronized internal fun disableSocks() {
+        socksReactor?.close()
+        socksReactor = null
+    }
+
+    @Synchronized override fun close() {
         invalidate("stopped", true)
+        // Keep the final closed reactor available for lifetime accounting on this retired session.
         socksReactor?.close()
         reactor.close()
     }

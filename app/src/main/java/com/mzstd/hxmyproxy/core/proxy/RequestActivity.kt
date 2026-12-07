@@ -21,6 +21,8 @@ data class RequestActivityRecord(
     val dnsSource: String? = null,
     val uploadBytes: Long? = null,
     val downloadBytes: Long? = null,
+    val tcpSetupMs: Long? = null,
+    val lastDnsReadyMs: Long? = null,
 )
 
 class RequestActivityStore(private val capacity: Int = 256, private val clock: () -> Long = System::currentTimeMillis) {
@@ -51,9 +53,11 @@ class RequestActivityStore(private val capacity: Int = 256, private val clock: (
         val current = rows[token.key] ?: return@synchronized // Never resurrect an evicted request with incomplete evidence.
         rows[token.key] = transform(current).copy(updatedAt = clock())
     }
-    fun dns(token: Token?, source: String) = change(token) { it.copy(dnsSource = source.take(40)) }
-    fun connected(token: Token?, peer: String?) = change(token) {
-        if (it.outcome in terminalErrors) it else it.copy(outcome = RequestOutcome.CONNECTED, peer = peer?.take(80))
+    fun dns(token: Token?, source: String, elapsedMs: Long? = null) = change(token) {
+        it.copy(dnsSource = source.take(40), lastDnsReadyMs = elapsedMs)
+    }
+    fun connected(token: Token?, peer: String?, tcpSetupMs: Long? = null) = change(token) {
+        if (it.outcome in terminalErrors) it else it.copy(outcome = RequestOutcome.CONNECTED, peer = peer?.take(80), tcpSetupMs = tcpSetupMs)
     }
     fun datagramReady(token: Token?, peer: String?) = change(token) {
         if (it.outcome in terminalErrors) it else it.copy(outcome = RequestOutcome.CONNECTED, peer = peer?.take(80), stage = "udp-ready")

@@ -142,6 +142,22 @@ class RuleApplicationLifecycleTest {
         }
     }
 
+    @Test fun runningServiceAppliesDnsConcurrencyAndKeepsItsRuleSnapshot() = fixture {
+        start(protected.copy(maxConcurrentDnsQueries = 5))
+        val connector = repository.javaClass.getDeclaredField("connector").apply { isAccessible = true }.get(repository)
+            as com.mzstd.hxmyproxy.core.proxy.OutboundConnector
+        val scope = repository.javaClass.getDeclaredField("sessionScope").apply { isAccessible = true }
+        val session = scope.get(repository)
+        val rules = repository.state.value.ruleApplication
+        for (limit in listOf(5, 24, 1, 12)) {
+            save(protected.copy(maxConcurrentDnsQueries = limit))
+            await("live DNS limit $limit") { connector.dnsStats().limit == limit }
+            assertSame(session, scope.get(repository))
+            assertEquals(rules, repository.state.value.ruleApplication)
+            assertTrue(adStatus().contains("403"))
+        }
+    }
+
     @Test fun emptySnapshotFailedProtectionStopsServiceAndRequiresExplicitRestart() = fixture {
         start(base)
         assertEquals(0, repository.state.value.ruleApplication.counts.total)
@@ -164,6 +180,51 @@ class RuleApplicationLifecycleTest {
         }
         assertTrue(adStatus().contains(" 403 "))
         assertEquals(1, repository.state.value.ruleApplication.counts.userDirect)
+    }
+
+    @Test fun liveTcpRetiresAfterSuccessfulPublishButSurvivesFailedBuild() = fixture {
+        val address = java.net.InetAddress.getByName("10.0.2.15")
+        val baseline = protected.copy(blockPrivateLanEgress = false)
+        val blocked = baseline.copy(userRejectRules = listOf(RuleEntry(address.hostAddress!!)))
+        start(baseline)
+        ServerSocket(0, 2, address).use { origin ->
+            origin.soTimeout = 2000
+            fun open(): Pair<Socket, String> {
+                val client = Socket(address, port)
+                client.soTimeout = 2500
+                try {
+                    val target = "${address.hostAddress}:${origin.localPort}"
+                    client.getOutputStream().write("CONNECT $target HTTP/1.1\r\nHost: $target\r\n\r\n".toByteArray())
+                    val head = StringBuilder()
+                    while (!head.endsWith("\r\n\r\n")) {
+                        val ch = client.getInputStream().read(); check(ch >= 0 && head.length < 8192); head.append(ch.toChar())
+                    }
+                    return client to head.toString()
+                } catch (e: Throwable) { client.close(); throw e }
+            }
+            val (client, response) = open()
+            client.use {
+                assertTrue(response.startsWith("HTTP/1.1 200"))
+                origin.accept().use { peer ->
+                    peer.soTimeout = 1500
+                    fun transfer(value: Int) {
+                        peer.getOutputStream().write(value); assertEquals(value, client.getInputStream().read())
+                        client.getOutputStream().write(value); assertEquals(value, peer.getInputStream().read())
+                    }
+                    transfer(1)
+                    faults.failing = true; save(blocked)
+                    await("bad build reported") { repository.state.value.ruleApplication.phase == RuleApplyPhase.FAILED }
+                    transfer(2)
+                    faults.failing = false; repository.retryRules()
+                    await("new protection acknowledged") {
+                        repository.state.value.ruleApplication.let { it.phase == RuleApplyPhase.APPLIED && it.counts.userReject == 1 }
+                    }
+                    try { assertEquals(-1, client.getInputStream().read()) } catch (_: java.net.SocketException) {}
+                    val (denied, reply) = open()
+                    denied.use { assertTrue(reply.startsWith("HTTP/1.1 403")) }
+                }
+            }
+        }
     }
 
     @Test fun goodSnapshotSurvivesBoundedRetriesAndManualRetryRecovers() = fixture {

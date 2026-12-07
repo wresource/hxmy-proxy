@@ -21,6 +21,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mzstd.hxmyproxy.R
 import com.mzstd.hxmyproxy.core.proxy.RequestActivityRecord
 import com.mzstd.hxmyproxy.core.proxy.RequestOutcome
+import com.mzstd.hxmyproxy.core.proxy.RequestTrace
 import com.mzstd.hxmyproxy.core.rules.RuleAction
 import com.mzstd.hxmyproxy.core.rules.RuleScope
 import com.mzstd.hxmyproxy.ui.MainUiState
@@ -135,7 +136,7 @@ private fun ConnectionStatus(record: RequestActivityRecord) {
             Text(stringResource(outcomeLabel(record.outcome)), Modifier.padding(horizontal = 10.dp, vertical = 5.dp), style = MaterialTheme.typography.labelMedium)
         }
         Spacer(Modifier.weight(1f))
-        Text("${record.protocol} · ${activityTime(record.updatedAt)}", style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+        Text("${stringResource(R.string.activity_proxy_entry, record.protocol)} · ${activityTime(record.updatedAt)}", style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
     }
 }
 
@@ -149,7 +150,7 @@ private fun DomainDetailContent(state: DomainDetailState, onEdit: () -> Unit, on
     if (state.paused) Text(stringResource(R.string.ui_paused_snapshot), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
     row.displayedRequest?.let { record ->
         ConnectionStatus(record)
-        if (record.outcome in listOf(RequestOutcome.FAILED, RequestOutcome.BLOCKED)) {
+        if (record.outcome in listOf(RequestOutcome.FAILED, RequestOutcome.BLOCKED) || record.stage == RequestTrace.RULE_CHANGED) {
             Text(stringResource(requestExplanation(record)), style = MaterialTheme.typography.bodyMedium)
         }
     } ?: Text(stringResource(if (state.logging) R.string.ui_no_request_evidence else R.string.ui_request_logging_off),
@@ -225,6 +226,10 @@ private fun ConnectionDetailContent(host: String, record: RequestActivityRecord)
         DetailValueRow("ID", record.requestId.toString(), mono = true)
         DetailValueRow(stringResource(R.string.ui_stage), record.stage ?: "—")
         DetailValueRow("DNS", record.dnsSource ?: "—")
+        record.tcpSetupMs?.let { total ->
+            DetailValueRow(stringResource(R.string.activity_tcp_setup), stringResource(R.string.activity_milliseconds, total))
+            record.lastDnsReadyMs?.let { dns -> DetailValueRow(stringResource(R.string.activity_dns_ready), stringResource(R.string.activity_milliseconds, dns)) }
+        }
         DetailValueRow(stringResource(R.string.ui_peer), record.peer ?: "—", mono = true)
         if (!record.error.isNullOrBlank()) SelectionContainer { Text(record.error, style = MaterialTheme.typography.bodySmall) }
     }
@@ -240,6 +245,7 @@ internal fun ruleSourceLabel(source: String?) = when (source) {
 }
 internal fun recordedActionLabel(action: String?) = RuleAction.entries.firstOrNull { it.name == action }?.let(::actionLabel) ?: R.string.ui_unknown
 internal fun requestExplanation(record: RequestActivityRecord): Int = when {
+    record.stage == RequestTrace.RULE_CHANGED -> R.string.ui_rule_connection_ended
     record.outcome == RequestOutcome.BLOCKED -> R.string.ui_explain_blocked
     record.outcome == RequestOutcome.FAILED -> when (record.errorCode) {
         "dns" -> R.string.direct_fail_reason_dns

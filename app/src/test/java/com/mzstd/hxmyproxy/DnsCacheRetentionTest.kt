@@ -15,6 +15,30 @@ import kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn
 /** Exercise the production connector cache; only the network lookup and entry ages are controlled. */
 class DnsCacheRetentionTest {
     private val address = InetAddress.getByName("192.0.2.80")
+    @Test(timeout = 10000) fun defaultCacheUsesElapsedTimeAndExpiresAfterSleep() = runBlocking {
+        val time = java.util.concurrent.atomic.AtomicLong(100_000L)
+        val calls = AtomicInteger()
+        io.mockk.mockkStatic(android.os.SystemClock::class)
+        try {
+            io.mockk.every { android.os.SystemClock.elapsedRealtime() } answers { time.get() }
+            val connector = OutboundConnector(object : EgressGuard {
+                override fun isAllowed(addr: InetAddress) = true
+            }, systemDns = SystemDnsLookup { _, _ -> calls.incrementAndGet(); listOf(address) })
+                .apply { backupDnsEnabled = false }
+            try {
+                suspend fun lookup() = invokeSuspend(connector, "resolve", "ttl.example", null, null)
+                lookup()
+                time.addAndGet(29_999L)
+                lookup()
+                assertEquals(1, calls.get())
+                time.incrementAndGet() // elapsedRealtime includes device sleep
+                lookup()
+                println("elapsed=30000ms lookups=${calls.get()} expired=${connector.dnsStats().cacheExpired}")
+                assertEquals(2, calls.get())
+                assertEquals(1L, connector.dnsStats().cacheExpired)
+            } finally { connector.cancelPendingDns() }
+        } finally { io.mockk.unmockkStatic(android.os.SystemClock::class) }
+    }
     private inner class Fixture(val onLookup: suspend (String) -> Unit = {}) {
         val calls = ConcurrentHashMap<String, AtomicInteger>()
         val c = testConnector(object : EgressGuard { override fun isAllowed(addr: InetAddress) = true },
@@ -35,7 +59,7 @@ class DnsCacheRetentionTest {
         }
         fun age(host: String, ageMs: Long) {
             val e = entry(host)
-            e.javaClass.getDeclaredField("atMs").apply { isAccessible = true }.setLong(e, System.currentTimeMillis() - ageMs)
+            e.javaClass.getDeclaredField("atMs").apply { isAccessible = true }.setLong(e, System.nanoTime() / 1_000_000L - ageMs)
         }
         fun count(host: String) = calls[host]?.get() ?: 0
         suspend fun fill() { resolve("hot.example"); repeat(511) { resolve("cold-$it.example") }; assertEquals(512, c.dnsStats().cached) }

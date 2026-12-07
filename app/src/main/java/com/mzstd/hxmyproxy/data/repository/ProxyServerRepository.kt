@@ -35,6 +35,7 @@ import com.mzstd.hxmyproxy.core.proxy.TrafficAccounting
 import com.mzstd.hxmyproxy.core.security.DefaultEgressGuard
 import com.mzstd.hxmyproxy.core.security.SingleCredentialAuthenticator
 import com.mzstd.hxmyproxy.core.security.SubnetAccessController
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -136,7 +137,7 @@ class ProxyServerRepository @Inject constructor(
     @Volatile private var ruleSession: RuleApplySession? = null
     @Volatile private var serverObservers: Job? = null
     // accept 握手 / relay 搬字节各自的有界线程池：硬限阻塞线程数，杜绝用户把连接数/并行度「拉满」时
-    // limitedParallelism 弹性视图导致的线程爆炸 → native OOM。会话级，stop()/热重启时 shutdownNow。
+    // limitedParallelism 弹性视图导致的线程爆炸 → native OOM。会话级，停止或手动全量重置时关闭。
     @Volatile private var acceptExecutor: ExecutorService? = null
     @Volatile private var relayExecutor: ExecutorService? = null
     /** NIO 非阻塞 relay 反应堆（会话级：startServers 创建+start、stopServers stop）。 */
@@ -145,7 +146,9 @@ class ProxyServerRepository @Inject constructor(
     @Volatile private var dnsMessages: com.mzstd.hxmyproxy.core.proxy.DnsMessageQuery? = null
     @Volatile private var echoMessages: com.mzstd.hxmyproxy.core.proxy.EchoMessageQuery? = null
     @Volatile private var udpIngress: com.mzstd.hxmyproxy.core.proxy.SocksUdpIngressFactory? = null
-    @Volatile private var lastServerKey: String = ""
+    private var listenerPorts: Map<ProxyProtocol, Int> = emptyMap()
+    private var acceptDispatcher: CoroutineDispatcher? = null
+    private var relayDispatcher: CoroutineDispatcher? = null
     @Volatile private var lastRecordedEntryKey: String = ""
     // 上次实际生效的准入网段(hostAddress 集)。①换网瞬间 scan 空时保留旧准入不清空;②evict 只在准入真变化时跑。
     @Volatile private var lastAdmitKey: Set<String> = emptySet()
@@ -302,15 +305,7 @@ class ProxyServerRepository @Inject constructor(
                     if (sessionScope !== session || !session.isActive) return@collect
                     currentSettings = ns
                     applyTunables(ns)
-                    if (running && serverKey(ns) != lastServerKey) {
-                        // 端口 / 协议开关 / 并行度变更 → 热重启监听，即时生效（无需手动保存）
-                        stopServers()
-                        // 与 start()/stop() 一致地清零计数：stopServers 会 shutdownNow 掉 dispatcher，
-                        // 在途连接 finally 里的 registry.release() 恢复时机不可控 → 计数可能残留，
-                        // 表现为某个客户端 IP 卡在 maxPerClient、之后新连接被静默拒绝（唯一按来源 IP 的闸门）。
-                        registry.reset()
-                        startServers(session, ns)
-                    }
+                    if (running) reconcileListeners(session, ns)
                     refresh()
                 }
                 // Equality may read disk collections; never compare rule inputs under the lifecycle lock.
@@ -514,16 +509,19 @@ class ProxyServerRepository @Inject constructor(
             val result = runCatching {
                 Ev.k(LogCat.SVC, "manual.reset", "by" to "user")
                 // 段①：全量重置 app 层。
-                connector.cancelPendingDns()
-                connector.clearDnsCache() // preserve manual reset's existing health reset
-                stopServers()
-                registry.reset()
-                connectivityObserver.stop()
-                connectivityObserver.start()
-                underlyingNetworkProvider.pause()
-                underlyingNetworkProvider.start()
-                startServers(session, currentSettings)
-                refresh()
+                synchronized(lifecycleLock) {
+                    if (!running || sessionScope !== session || !session.isActive) return@launch
+                    connector.cancelPendingDns()
+                    connector.clearDnsCache() // preserve manual reset's existing health reset
+                    stopServers()
+                    registry.reset()
+                    connectivityObserver.stop()
+                    connectivityObserver.start()
+                    underlyingNetworkProvider.pause()
+                    underlyingNetworkProvider.start()
+                    startServers(session, currentSettings)
+                    refresh()
+                }
                 // 段②：主动探测最近客户端（每个目标最多 3 发；发包本身就是目的——刷沿路表项）。
                 // 排除本机自身地址（自用代理时本机 IP 也在 recent 里,探自己必通 → DONE_OK 假阳性
                 // 会掩盖真客户端的黑洞,review 抓的）;只探当前入口子网内的目标。
@@ -536,7 +534,7 @@ class ProxyServerRepository @Inject constructor(
                 if (reachable) ManualResetPhase.DONE_OK else ManualResetPhase.DONE_LINK_DEAD
             }.getOrElse { ManualResetPhase.DONE_LINK_DEAD }
             Ev.k(LogCat.SVC, "manual.reset.done", "result" to result, "targets" to lastSeenClients.size)
-            _resetState.value = result
+            synchronized(lifecycleLock) { if (sessionScope === session) _resetState.value = result }
         }
     }
 
@@ -741,6 +739,7 @@ class ProxyServerRepository @Inject constructor(
         // 背压统计：本窗口结束隧道的完整存活期聚合，非活跃隧道实时值。无隧道结束则为 null，
         // 此时整组字段省略，不打 0% 噪音。
         val stall = com.mzstd.hxmyproxy.core.proxy.RelayStallStats.snapshotAndReset()
+        val dns = connector.dnsStats()
         // 显式类型参数:字段数已到几十个、值类型混杂(String/Int/Long/枚举/null),
         // 交给推断会在加字段时随机崩掉,报错还指向整个 arrayOf 而不是新加的那一行。
         val kv = arrayOf<Pair<String, Any?>>(
@@ -818,13 +817,13 @@ class ProxyServerRepository @Inject constructor(
             // 而一旦非零就说明解析在排队或超时——0804 那次「CONNECT 都收下了、上游一条没建、
             // CPU 0%」的卡死，当时心跳里没有任何字段能指认它，只能靠黑盒测量猜外因。
             // fly=当前在途解析数，cache=缓存条目数（后者恒为 0 曾经就是「缓存是死代码」的信号）。
-            "dns" to connector.dnsStats().let { d ->
-                if (d.rejected > 0L || d.timedOut > 0L) {
-                    "rej:${d.rejected},to:${d.timedOut},fly:${d.inflight},cache:${d.cached}"
+            "dns" to dns.let { d ->
+                if (d.rejected > 0L || d.timedOut > 0L || d.waitingForSlot > 0 || d.admittedAfterWait > 0L) {
+                    "rej:${d.rejected},to:${d.timedOut},fly:${d.inflight},cache:${d.cached},waiting:${d.waitingForSlot},admittedAfterWait:${d.admittedAfterWait},limit:${d.limit}"
                 } else null
             },
             // Capacity pressure must be distinguishable from network/policy invalidation.
-            "dnsCache" to connector.dnsStats().let { d ->
+            "dnsCache" to dns.let { d ->
                 if (d.cacheHits + d.cacheMisses > 0)
                     "size:${d.cached},hit:${d.cacheHits},miss:${d.cacheMisses},expired:${d.cacheExpired},evicted:${d.cacheEvicted}"
                 else null
@@ -832,7 +831,7 @@ class ProxyServerRepository @Inject constructor(
             // 成功解析的耗时分布（0806 补）。此前只记失败，于是「DNS_STEP_TIMEOUT_MS 该定多少」
             // 无从判断——0806 日志里 102 次等满 1500ms，而救援中位只要 510ms，
             // 但没有成功样本就不知道调短会不会误伤。hedge= 是对冲抢答生效的次数。
-            "dnsok" to connector.dnsStats().let { d ->
+            "dnsok" to dns.let { d ->
                 if (d.okCount > 0L) {
                     "n:${d.okCount},avg:${d.okAvgMs},p50:${d.okP50Ms},p90:${d.okP90Ms},max:${d.okMaxMs}" +
                         (if (d.rescueUses > 0L) ",rescue:${d.rescueUses}" else "") +
@@ -924,83 +923,115 @@ class ProxyServerRepository @Inject constructor(
         //  - relayDispatcher：relay 双向搬字节。每连接双向各占 1 槽 → 容量 2×relayParallelism（≤128，硬顶）。
         //    用 newFixedThreadPool 而非 Dispatchers.IO.limitedParallelism(N)：后者是弹性视图、不受
         //    io.parallelism 钳制，「拉满」时会把底层池弹到上千线程 → native OOM 崩溃（见 HxmyProxyApp 注释）。
-        acceptExecutor?.shutdownNow()
-        relayExecutor?.shutdownNow()
+        check(acceptExecutor == null && relayExecutor == null) { "Listener runtime already active" }
         val accExec = Executors.newFixedThreadPool(ACCEPT_THREADS, daemonFactory("hxmy-accept"))
         val relExec = Executors.newFixedThreadPool(2 * s.limits.relayParallelism, daemonFactory("hxmy-relay"))
         acceptExecutor = accExec
         relayExecutor = relExec
-        val acceptDispatcher = accExec.asCoroutineDispatcher()
-        val relayDispatcher = relExec.asCoroutineDispatcher()
+        acceptDispatcher = accExec.asCoroutineDispatcher()
+        relayDispatcher = relExec.asCoroutineDispatcher()
         // NIO 非阻塞 relay 反应堆（会话级）：flag 开则创建并 start，CONNECT/SOCKS 隧道走它；否则 null（回退阻塞 relay）。
         // selector 数按 CPU 核数自动拉满（NIO 的并行维度），封顶 NIO_RELAY_WORKERS_MAX。
         val nioWorkers = Runtime.getRuntime().availableProcessors().coerceIn(2, NIO_RELAY_WORKERS_MAX)
         val reactor = if (USE_NIO_RELAY) NioRelayReactor(workerCount = nioWorkers).also { it.start() } else null
         nioReactor = reactor
-        val datagrams = if (s.httpEnabled || s.socksEnabled) ConnectUdpSession(enableSocks = s.socksEnabled) else null
-        udpSession = datagrams
-        val dns=if(datagrams!=null)com.mzstd.hxmyproxy.core.proxy.AndroidDnsMessageQuery() else null
-        dnsMessages=dns
-        val echo=if(datagrams!=null)com.mzstd.hxmyproxy.core.proxy.AndroidEchoMessageQuery() else null
-        echoMessages=echo
-        val ingress = if (s.socksEnabled) com.mzstd.hxmyproxy.core.proxy.AndroidSocksUdpIngressFactory(appContext) else null
-        udpIngress = ingress
-        val list = mutableListOf<ProxyServer>()
-        val socksServer = if (s.socksEnabled) Socks5ProxyServer(acceptDispatcher, accessController, registry, connector, relay,
-            { authenticator }, { currentSettings.limits }, relayDispatcher, accounting, ruleEngine, reactor, USE_NIO_RELAY,
-            datagrams, ingress, com.mzstd.hxmyproxy.core.proxy.AndroidTcpBindListenerFactory(appContext),dnsMessages=dns,echoMessages=echo,
-            proxyLocalTargets={ !egressGuard.blockPrivateLan }) else null
-        if (s.httpEnabled) {
-            HttpProxyServer(acceptDispatcher, accessController, registry, connector, relay, { authenticator }, { currentSettings.limits }, relayDispatcher, accounting, trafficSink, ruleEngine, reactor, USE_NIO_RELAY, datagrams,
-                socksCapabilities = { socksServer?.capabilities() },dnsMessages=dns,echoMessages=echo,
-                proxyLocalTargets={ !egressGuard.blockPrivateLan })
-                .also { it.start(scope, s.httpPort); list += it }
+        reconcileListeners(scope, s)
+    }
+
+    private fun configuredPorts(s: ProxySettings) = buildMap {
+        if (s.httpEnabled) put(ProxyProtocol.HTTP, s.httpPort)
+        if (s.socksEnabled) put(ProxyProtocol.SOCKS5, s.socksPort)
+        if (s.pacEnabled) put(ProxyProtocol.PAC, s.pacPort)
+    }
+
+    /** Called under lifecycleLock. Unaffected listeners retain their sockets, quotas and workers. */
+    private fun reconcileListeners(scope: CoroutineScope, s: ProxySettings) {
+        val desired = configuredPorts(s)
+        if (desired == listenerPorts) return
+        val retained = servers.filter { server ->
+            // A previously conflicting port may have just been freed by the other switch.
+            val keep = desired[server.protocol] == listenerPorts[server.protocol] && server.bindError.value == null
+            if (!keep) server.stop()
+            keep
+        }.toMutableList()
+        servers = retained.toList()
+        if (ProxyProtocol.SOCKS5 !in desired) {
+            udpIngress?.close()
+            udpIngress = null
+            udpSession?.disableSocks()
         }
-        socksServer?.also { it.start(scope,s.socksPort); list += it }
-        if (s.pacEnabled) {
-            PacServer(
-                acceptDispatcher, accessController, registry,
-                httpProxyPort = { if (currentSettings.httpEnabled) currentSettings.httpPort else null },
-            ) { generatePac() }
-                .also { it.start(scope, s.pacPort); list += it }
+        val businessEnabled = s.httpEnabled || s.socksEnabled
+        if (!businessEnabled) closeDatagramServices()
+        else if (udpSession == null) {
+            udpSession = ConnectUdpSession()
+            dnsMessages = com.mzstd.hxmyproxy.core.proxy.AndroidDnsMessageQuery()
+            echoMessages = com.mzstd.hxmyproxy.core.proxy.AndroidEchoMessageQuery()
         }
-        servers = list
-        lastServerKey = serverKey(s)
-        // 观察每台 server 的 bind 结果：失败（端口占用/无效）即时汇入 state 提示用户，而非崩溃或静默。
+        if (s.socksEnabled && udpIngress == null) {
+            udpSession!!.enableSocks()
+            udpIngress = com.mzstd.hxmyproxy.core.proxy.AndroidSocksUdpIngressFactory(appContext)
+        }
+        val accept = checkNotNull(acceptDispatcher)
+        val transfer = checkNotNull(relayDispatcher)
+        for ((protocol, port) in desired) {
+            if (retained.any { it.protocol == protocol }) continue
+            val server = when (protocol) {
+                ProxyProtocol.HTTP -> HttpProxyServer(accept, accessController, registry, connector, relay,
+                    { authenticator }, { currentSettings.limits }, transfer, accounting, trafficSink, ruleEngine,
+                    nioReactor, USE_NIO_RELAY, udpSession,
+                    socksCapabilities = { (servers.find { it.protocol == ProxyProtocol.SOCKS5 } as? Socks5ProxyServer)?.capabilities() },
+                    dnsMessages = dnsMessages, echoMessages = echoMessages, proxyLocalTargets = { !egressGuard.blockPrivateLan },
+                    keepPushConnections = { currentSettings.keepPushConnections })
+                ProxyProtocol.SOCKS5 -> Socks5ProxyServer(accept, accessController, registry, connector, relay,
+                    { authenticator }, { currentSettings.limits }, transfer, accounting, ruleEngine, nioReactor,
+                    USE_NIO_RELAY, udpSession, udpIngress, com.mzstd.hxmyproxy.core.proxy.AndroidTcpBindListenerFactory(appContext),
+                    dnsMessages = dnsMessages, echoMessages = echoMessages, proxyLocalTargets = { !egressGuard.blockPrivateLan },
+                    keepPushConnections = { currentSettings.keepPushConnections })
+                ProxyProtocol.PAC -> PacServer(accept, accessController, registry,
+                    httpProxyPort = { servers.firstOrNull { it.protocol == ProxyProtocol.HTTP }?.boundPort?.value },
+                    pacForLocalAddress = ::generatePac)
+            }
+            retained += server
+            servers = retained.toList()
+            server.start(scope, port)
+        }
+        servers = retained.sortedBy { it.protocol.ordinal }
+        listenerPorts = desired
         serverObservers?.cancel()
         serverObservers = scope.launch {
-            list.forEach { srv ->
-                launch { srv.bindError.collect { recomputeServerStatus() } }
-                launch { srv.boundPort.collect { recomputeServerStatus() } }
+            servers.forEach { server ->
+                launch { server.bindError.collect { recomputeServerStatus() } }
+                launch { server.boundPort.collect { recomputeServerStatus() } }
             }
         }
     }
 
-    private fun stopServers() {
-        val datagrams = udpSession
+    private fun closeDatagramServices() {
+        udpSession?.close()
         udpSession = null
-        datagrams?.close() // revoke pending and established work before resetting counters/executors
         dnsMessages?.close()
-        dnsMessages=null
+        dnsMessages = null
         echoMessages?.close()
-        echoMessages=null
+        echoMessages = null
         udpIngress?.close()
         udpIngress = null
+    }
+
+    private fun stopServers() {
+        closeDatagramServices()
         serverObservers?.cancel()
         serverObservers = null
-        // 先各 server.stop()（主动关在途 socket → 阻塞 read 抛错 → relay 协程退出、线程空出），
-        // 再 shutdownNow 回收池线程释放内存。顺序很重要：阻塞 read 不响应线程中断，只响应 socket 关闭。
         servers.forEach { it.stop() }
         servers = emptyList()
-        // reactor 拆除全部在途隧道（resume 各 relay 协程）+ 关 selector；再回收阻塞池。
-        // stop() 内部会 join 等 worker 收尾完成——保证全部 resume 已发出后才走到下面的
-        // shutdownNow，消除「resume 分发撞上已关闭 dispatcher」的竞态。
+        listenerPorts = emptyMap()
         nioReactor?.stop()
         nioReactor = null
         acceptExecutor?.shutdownNow()
         relayExecutor?.shutdownNow()
         acceptExecutor = null
         relayExecutor = null
+        acceptDispatcher = null
+        relayDispatcher = null
         _state.update { it.copy(portBindErrors = emptySet()) }
     }
 
@@ -1016,28 +1047,16 @@ class ProxyServerRepository @Inject constructor(
     }
 
     /** 汇总各 server 的 bind 状态（端口是否起来 / bind 失败的协议）到 state，供诊断与设置页提示。 */
-    private fun recomputeServerStatus() {
-        // 停止后到来的滞后回调不再发布（stop() 已重置 state，避免被旧 server 列表覆盖）。
-        if (!running) return
-        val errs = servers.filter { it.bindError.value != null }.map { it.protocol }.toSet()
-        _state.update { st ->
-            st.copy(
-                portBindErrors = errs,
-                diagnostics = st.diagnostics.copy(
-                    httpPortUp = portUp(ProxyProtocol.HTTP),
-                    socksPortUp = portUp(ProxyProtocol.SOCKS5),
-                    pacPortUp = portUp(ProxyProtocol.PAC),
-                ),
-            )
-        }
+    private fun recomputeServerStatus() = synchronized(lifecycleLock) {
+        if (!running) return@synchronized
+        val actual = servers.associate { it.protocol to it.boundPort.value }
+        val errors = servers.filter { it.bindError.value != null }.mapTo(mutableSetOf()) { it.protocol }
+        _state.update { state -> state.copy(portBindErrors = errors,
+            diagnostics = state.diagnostics.copy(
+                httpPortUp = actual[ProxyProtocol.HTTP] != null, httpBoundPort = actual[ProxyProtocol.HTTP],
+                socksPortUp = actual[ProxyProtocol.SOCKS5] != null, socksBoundPort = actual[ProxyProtocol.SOCKS5],
+                pacPortUp = actual[ProxyProtocol.PAC] != null, pacBoundPort = actual[ProxyProtocol.PAC])) }
     }
-
-    /**
-     * 影响监听结构的设置指纹（端口/协议开关）；变化即触发热重启。
-     * relayParallelism 已移出——避免拖性能滑块触发热重启把活跃隧道变孤儿（其变更在下次启动时生效）。
-     */
-    private fun serverKey(s: ProxySettings): String =
-        "${s.httpEnabled}:${s.httpPort}|${s.socksEnabled}:${s.socksPort}|${s.pacEnabled}:${s.pacPort}"
 
     /** 停止态也扫描接口，便于用户先选接口再启动（运行态由 [refresh] 维护，故此处直接返回）。 */
     suspend fun refreshInterfaces() {
@@ -1110,6 +1129,7 @@ class ProxyServerRepository @Inject constructor(
         egressGuard.blockPrivateLan = s.blockPrivateLanEgress
         authenticator.enabled = s.authEnabled
         connector.backupDnsEnabled = s.backupDnsEnabled
+        connector.setMaxConcurrentDnsQueries(s.maxConcurrentDnsQueries)
         connector.egressFallback = s.egressFallback
         // 出口选择的**变更**落盘（只记变化，`x=旧->新`）。此前它完全不落盘,属于「配置态不可见」——
         // 比事件缺失更隐蔽:事件没了至少能感觉到日志断档,配置态没了连该问什么都不知道。
@@ -1262,9 +1282,6 @@ class ProxyServerRepository @Inject constructor(
         }
     }
 
-    private fun portUp(p: ProxyProtocol): Boolean =
-        servers.firstOrNull { it.protocol == p }?.boundPort?.value != null
-
     private fun computeEntries(selected: List<ShareInterface>, s: ProxySettings): List<ProxyEntry> {
         val list = ArrayList<ProxyEntry>()
         // v4 接口排在前面。首条 entry 是 primary——它进通知栏、二维码和「复制」按钮，
@@ -1286,7 +1303,15 @@ class ProxyServerRepository @Inject constructor(
     }
 
     /** 动态 PAC（委托 [PacGenerator]）。 */
-    fun generatePac(): String = PacGenerator.generate(_state.value.recommendedEntries, !egressGuard.blockPrivateLan)
+    private fun generatePac(localAddress: String?): String? = synchronized(lifecycleLock) {
+        val live = servers.associate { it.protocol to it.boundPort.value }
+        val configured = _state.value.recommendedEntries
+        val available = configured.filter { live[it.protocol] == it.port }
+        if (available.none { it.protocol != ProxyProtocol.PAC } && (currentSettings.httpEnabled || currentSettings.socksEnabled)) {
+            // Avoid caching a DIRECT-only script (or advertising a port owned by another process).
+            null
+        } else PacGenerator.generate(available, !egressGuard.blockPrivateLan, localAddress)
+    }
 
     private companion object {
         const val TOP_DOMAINS = 20

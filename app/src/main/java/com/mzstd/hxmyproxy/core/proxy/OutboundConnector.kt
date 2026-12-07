@@ -20,6 +20,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.ExecutorCoroutineDispatcher
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
@@ -90,6 +91,8 @@ class OutboundConnector(
         com.mzstd.hxmyproxy.core.network.AndroidSystemDnsLookup,
     private val datagramFactory: DatagramEndpointFactory = AndroidDatagramEndpointFactory,
     private val datagramTargetAllowed: (InetAddress) -> Boolean = DatagramTargetGuard::isAllowed,
+    // TTL must include device sleep and must not change when the wall clock is corrected.
+    private val dnsCacheClockMs: () -> Long = android.os.SystemClock::elapsedRealtime,
 ) {
     /**
      * 进程级短 TTL DNS 缓存：首屏同域名多次建连只解析一次，VPN 切换/DNS 漂移在 TTL 内自然失效。
@@ -137,16 +140,29 @@ class OutboundConnector(
     )
 
     private class DnsLease(val key: DnsKey, val id: Long) {
-        val connected = AtomicBoolean(false)
+        // Written under dnsLock. Zero = no success, -1 = multiple proven service ports.
+        // A failure on one port must never invalidate another service on the same host.
+        var provenPort = 0
+        @Volatile var successRevision = 0L
+        fun protects(port: Int, revisionAtDial: Long): Boolean =
+            successRevision != revisionAtDial || (provenPort != 0 && provenPort != port)
+        // One verified TCP peer/port per DNS answer. Expires with this answer and its route.
+        var lastTcpPeer: InetSocketAddress? = null
         // Guarded by dnsLock. A failed refresh gets one primary-query interval of quiet;
         // cancellation is not a negative DNS result and must not set this cooldown.
         var recoverAfterNs: Long = 0
     }
 
-    /** 系统异步查询的全路径并发闸门，主路与互援共用；满载立即判负，不排队。 */
-    private val dnsSlots = java.util.concurrent.Semaphore(DNS_MAX_INFLIGHT)
+    /** Primary and system rescue share the same limit. Only an admitted shared
+     * primary can briefly wait for a permit; rescue and rechecks never queue here. */
+    private val dnsSlots = DnsQuerySlots()
+    fun setMaxConcurrentDnsQueries(limit: Int) = dnsSlots.setLimit(limit)
+    private val dnsWaiting = AtomicInteger()
+    private val dnsAdmittedAfterWait = java.util.concurrent.atomic.AtomicLong()
     private class PrimaryDnsQuery {
         val result = CompletableDeferred<List<InetAddress>>()
+        val started = CompletableDeferred<Unit>()
+        val stalledAdmission = CompletableDeferred<Unit>()
         val preempted = AtomicBoolean(false)
         lateinit var job: Job
     }
@@ -192,6 +208,7 @@ class OutboundConnector(
 
     /** 会话停止/重置时取消共享查询；独立调用者取消只撤销自己的等待。 */
     fun cancelPendingDns() {
+        egressHealth.cancelProbes()
         synchronized(dnsLock) {
             dnsScope.cancel()
             inflightDns.clear()
@@ -305,10 +322,29 @@ class OutboundConnector(
      * 归类器缺席时不报告——由计量侧的默认值兜底，宁可归进「其他」也不假装知道走了哪张网。
      */
     private fun reportEgress(sink: ((com.mzstd.hxmyproxy.core.stats.EgressKind) -> Unit)?, network: Network?) {
+        if (sink == null) return
         val classifier = egressClassifier ?: return
-        sink?.invoke(classifier(network))
+        // Accounting runs after the socket has connected. An unavailable platform
+        // classification must not lose the live socket or cause a second dial.
+        val kind = try { classifier(network) }
+        catch (e: CancellationException) { throw e }
+        catch (e: RuntimeException) {
+            throttledFileLog("egress-classify", "Egress classification unavailable: ${e.javaClass.simpleName}")
+            com.mzstd.hxmyproxy.core.stats.EgressKind.OTHER
+        }
+        sink(kind)
     }
 
+    /** The caller cannot close a connected socket it has not received yet. */
+    private inline fun <T : Closeable> T.handoffAfter(report: (T) -> Unit): T {
+        try {
+            report(this)
+            return this
+        } catch (failure: Throwable) {
+            closeQuietly()
+            throw failure
+        }
+    }
 
     /**
      * 出口网已被判定不通时的短路：**别再为它白等一次建连超时**。
@@ -353,14 +389,14 @@ class OutboundConnector(
                 )
             }
             run {
-                dialWithDnsRecovery(host, network, bypassVpn, trace,
-                    preferAlternate = { preferAlternateEgress(network, bypassVpn) && physicalFallback != null }) { addresses ->
-                    connectAny(orderAddresses(addresses, bypassVpn), port, network, bypassVpn)
+                dialWithDnsRecovery(host, port, network, bypassVpn, trace, peerOf = { it.inetAddress },
+                    preferAlternate = { preferAlternateEgress(network, bypassVpn) && physicalFallback != null }) { candidates ->
+                    connectAnyPrepared(candidates, port, network)
                 }
             }
-                .also {
+                .handoffAfter {
                     egressHealth.recordSuccess(healthAttempt)
-                    trace?.connected(host, it.inetAddress?.hostAddress, port, network?.networkHandle)
+                    trace?.connected(host, it.inetAddress?.hostAddress, port, network?.networkHandle, tcp = true)
                     reportEgress(onEgress, network)
                     // 通了就清零：连续失败被打断说明该 host 的直连当前是好的（见 DirectEgressFailures）。
                     if (bypassVpn) DirectEgressFailures.recordSuccess(host)
@@ -416,12 +452,12 @@ class OutboundConnector(
                 val alt = physicalFallback
                     ?: throw ProxyException(e.error, "degrade-no-route")
                 val fallbackAttempt = egressHealth.beginAttempt(alt)
-                dialWithDnsRecovery(host, alt, false, trace) { addresses ->
-                    connectAny(orderAddresses(addresses), port, alt)
+                dialWithDnsRecovery(host, port, alt, false, trace, peerOf = { it.inetAddress }) { candidates ->
+                    connectAnyPrepared(candidates, port, alt)
                 }
-                    .also {
+                    .handoffAfter {
                         egressHealth.recordSuccess(fallbackAttempt)
-                        trace?.connected(host, it.inetAddress?.hostAddress, port, alt.networkHandle)
+                        trace?.connected(host, it.inetAddress?.hostAddress, port, alt.networkHandle, tcp = true)
                         reportEgress(onEgress, alt)
                     }
             }
@@ -650,7 +686,7 @@ class OutboundConnector(
         cached?.let { hit ->
             val r = hit.answer
             trace?.dns(host, DnsSource.CACHE_SAME_NET, r.resolverNetId, r.addrs.size,
-                "entry=${r.lease?.id};generation=${key.generation};source=${r.source.code};age=${(System.currentTimeMillis() - hit.atMs) / 1000}s;${r.detail.orEmpty()}", r.addrs.first().hostAddress)
+                "entry=${r.lease?.id};generation=${key.generation};source=${r.source.code};age=${(dnsCacheClockMs() - hit.atMs) / 1000}s;${r.detail.orEmpty()}", r.addrs.first().hostAddress)
             return r
         }
         val flight = checkNotNull(acquired)
@@ -693,24 +729,42 @@ class OutboundConnector(
     }
 
     /** Feedback is an opportunity to recheck the primary, never proof that DNS is poisoned.
-     * The old usable rescue remains available. Only an exact, unproven answer entry can
-     * request one shared primary refresh; each caller owns its own sockets and may redial once.
+     * Preserve other proven ports and any success newer than this failed attempt.
+     * A single shared primary refresh may supply new candidates; each caller owns its sockets.
      * All work remains inside the caller's existing acquisition deadline. */
     private suspend fun <T : Closeable> dialWithDnsRecovery(
-        host: String, network: Network?, bypassVpn: Boolean, trace: RequestTrace?,
+        host: String, port: Int, network: Network?, bypassVpn: Boolean, trace: RequestTrace?,
+        peerOf: (T) -> InetAddress?,
         preferAlternate: () -> Boolean = { false },
         dial: suspend (List<InetAddress>) -> T,
     ): T {
         val route = if (bypassVpn) "DIRECT" else "PROXY:$egressFallback"
         val original = resolveDetailed(host, network, trace, route)
-        fun describe(answer: DnsAnswer, attempt: Int) {
+        val successRevision = original.lease?.successRevision ?: 0L
+        suspend fun dialAnswer(answer: DnsAnswer, attempt: Int): T {
+            val pool = checkedCandidates(orderAddresses(answer.addrs, bypassVpn), bypassVpn)
+            val lease = answer.lease
+            val previous = if (lease == null || pool.size < 2) null else synchronized(dnsLock) {
+                lease.lastTcpPeer?.takeIf { it.port == port && cachedAt(lease.key)?.answer === answer }?.address
+            }
+            val index = if (previous == null) -1 else pool.indexOf(previous)
+            val ordered = if (index <= 0) pool else {
+                val promoted = pool.toMutableList().apply { add(0, removeAt(index)) }
+                // A later winner can have the same family as the old first address.
+                // Keep DIRECT's other family in the next racing slot even on a cache hit.
+                if (bypassVpn) interleaveTcpFamilies(promoted, promoted.first()) else promoted
+            }
             if (trace != null && com.mzstd.hxmyproxy.core.log.FileLog.enabled) trace.dialCandidates(host, attempt,
-                answer.lease?.id, network?.networkHandle,
-                tcpCandidates(orderAddresses(answer.addrs, bypassVpn), bypassVpn).mapNotNull { it.hostAddress })
+                answer.lease?.id, network?.networkHandle, ordered.mapNotNull { it.hostAddress }, index > 0)
+            val socket = dial(ordered)
+            try {
+                // Reading the peer is advisory and must not interfere with the acquired socket.
+                recordDnsConnection(answer, port, if (pool.size > 1) runCatching { peerOf(socket) }.getOrNull() else null)
+                return socket
+            } catch (failure: Throwable) { socket.closeQuietly(); throw failure }
         }
         try {
-            describe(original, 1)
-            return dial(original.addrs).also { recordDnsConnection(original) }
+            return dialAnswer(original, 1)
         } catch (failure: ProxyException) {
             // An explicit local name/IP was rejected before DNS. Here a public name may have
             // received a captive/private answer. Never dial that address. Keep explicitly
@@ -721,7 +775,7 @@ class OutboundConnector(
                 ProxyException(ProxyError.ResolvedLocalNetworkBlocked, "dns-local-address") else failure
             if ((!resolvedPrivate && !failure.dnsRecoveryEligible) || preferAlternate()) throw reported
             val started = System.nanoTime()
-            val recovery = try { refreshFailedAnswer(original, network, requireAllowedAddress = resolvedPrivate) }
+            val recovery = try { refreshFailedAnswer(original, network, port, successRevision, requireAllowedAddress = resolvedPrivate) }
             catch (e: CancellationException) {
                 trace?.dnsRecovery(host, original.lease?.id, original.source, "cancelled", (System.nanoTime() - started) / 1_000_000L)
                 throw e
@@ -733,8 +787,7 @@ class OutboundConnector(
             if (next === original || next.addrs == original.addrs) throw reported
             trace?.dns(host, next.source, next.resolverNetId, next.addrs.size,
                 "attempt=2;recovery=primary;${next.detail.orEmpty()}", next.addrs.first().hostAddress)
-            describe(next, 2)
-            return try { dial(next.addrs).also { recordDnsConnection(next) } }
+            return try { dialAnswer(next, 2) }
             catch (nextFailure: ProxyException) {
                 if (resolvedPrivate && nextFailure.error === ProxyError.LocalNetworkBlocked) throw reported
                 throw nextFailure
@@ -746,21 +799,27 @@ class OutboundConnector(
     private fun preferAlternateEgress(network: Network?, bypassVpn: Boolean): Boolean =
         !bypassVpn && network != null && egressFallback == com.mzstd.hxmyproxy.core.model.EgressFallback.DEGRADE
 
-    private fun recordDnsConnection(answer: DnsAnswer) {
+    private fun recordDnsConnection(answer: DnsAnswer, port: Int, peer: InetAddress?) {
         synchronized(dnsLock) {
             val lease = answer.lease ?: return
-            if (cachedAt(lease.key)?.answer === answer) lease.connected.set(true)
+            if (cachedAt(lease.key)?.answer === answer) {
+                if (lease.provenPort == 0) lease.provenPort = port
+                else if (lease.provenPort != port) lease.provenPort = -1
+                lease.successRevision++
+                if (peer != null) lease.lastTcpPeer = InetSocketAddress(peer, port)
+            }
         }
     }
 
-    private suspend fun refreshFailedAnswer(failed: DnsAnswer, network: Network?, requireAllowedAddress: Boolean = false): DnsRecovery {
+    private suspend fun refreshFailedAnswer(failed: DnsAnswer, network: Network?, port: Int,
+                                           revisionAtDial: Long, requireAllowedAddress: Boolean = false): DnsRecovery {
         if (failed.source == DnsSource.LITERAL) return DnsRecovery(null, "literal")
         val lease = failed.lease ?: return DnsRecovery(null, "no-lease")
         val key = lease.key
         val flight = synchronized(dnsLock) {
             if (key.generation != dnsGeneration.get()) return DnsRecovery(null, "generation-changed")
             if (key.backupEnabled != backupDnsEnabled) return DnsRecovery(null, "policy-changed")
-            if (lease.connected.get()) return DnsRecovery(null, "already-connected")
+            if (lease.protects(port, revisionAtDial)) return DnsRecovery(null, "already-connected")
             val current = cachedAt(key) ?: return DnsRecovery(null, "expired")
             if (current.answer !== failed) return DnsRecovery(current.answer, "newer-cache")
             recoveringDns[key]?.let { it.waiters++; return@synchronized it }
@@ -774,7 +833,7 @@ class OutboundConnector(
                     when {
                         key.generation != dnsGeneration.get() -> DnsRecovery(null, "generation-changed")
                         key.backupEnabled != backupDnsEnabled -> DnsRecovery(null, "policy-changed")
-                        lease.connected.get() -> DnsRecovery(failed, "already-connected")
+                        lease.protects(port, revisionAtDial) -> DnsRecovery(failed, "already-connected")
                         cachedAt(key)?.answer !== failed -> DnsRecovery(null, "entry-changed")
                         addresses.isEmpty() || addresses.toSet() == failed.addrs.toSet() ||
                             (requireAllowedAddress && addresses.none(egressGuard::isAllowed)) -> {
@@ -831,7 +890,7 @@ class OutboundConnector(
 
     private fun cachedAt(key: DnsKey): CachedAddrs? = synchronized(dnsLock) {
         val c = dnsCache[key] ?: return@synchronized null
-        if (System.currentTimeMillis() - c.atMs >= DNS_TTL_MS) {
+        if (dnsCacheClockMs() - c.atMs >= DNS_TTL_MS) {
             dnsCache.remove(key)
             dnsCacheExpired++
             return@synchronized null
@@ -841,7 +900,7 @@ class OutboundConnector(
 
     /** Caller holds dnsLock. Capacity eviction never renews a survivor's TTL or lease. */
     private fun cacheAnswer(key: DnsKey, answer: DnsAnswer) {
-        val now = System.currentTimeMillis()
+        val now = dnsCacheClockMs()
         if (key !in dnsCache && dnsCache.size >= DNS_MAX_CACHE_ENTRIES) {
             val expired = dnsCache.entries.iterator()
             while (expired.hasNext()) {
@@ -880,7 +939,7 @@ class OutboundConnector(
                 try {
                     // A busy system resolver says nothing about the independent DoH capacity.
                     // Keep the established bounded rescue path; diagnose busy only if it cannot answer.
-                    primary.result.complete(resolveOnOrEmpty(network, host, DNS_QUERY_TIMEOUT_MS))
+                    primary.result.complete(resolveOnOrEmpty(network, host, DNS_QUERY_TIMEOUT_MS, primary = primary))
                 } catch (error: CancellationException) {
                     if (primary.preempted.get() && requestContext.isActive) primary.result.complete(emptyList())
                     else primary.result.cancel(error)
@@ -892,19 +951,28 @@ class OutboundConnector(
             val handoff = async {
                 val remaining = DNS_STEP_TIMEOUT_MS - (System.nanoTime() - started) / 1_000_000L
                 delay(remaining.coerceAtLeast(0))
-                if (!primary.result.isCompleted) {
+                if (primary.started.isCompleted && !primary.result.isCompleted) {
                     retainedDnsPrimaries.add(primary)
                     if (primary.result.isCompleted || !primary.job.isActive) retainedDnsPrimaries.remove(primary)
                 }
                 // Publish the acceptance boundary before any quota maintenance can suspend.
                 softReached.complete(Unit)
-                if (dnsSlots.availablePermits() == 0) yieldRetainedDnsPrimaries()
+                if (dnsSlots.availablePermits == 0) yieldRetainedDnsPrimaries()
             }
             val rescue = async {
+                // Do not start a speculative resolver just because a healthy burst is
+                // draining ahead of us. Start the ordinary hedge clock at native dispatch.
+                if (network != null) select<Unit> {
+                    primary.started.onAwait { }
+                    primary.stalledAdmission.onAwait { }
+                    primary.result.onAwait { }
+                    softReached.onAwait { }
+                }
                 val completedPrimary = select<List<InetAddress>?> {
                     primary.result.onAwait { it }
-                    if (network == null) softReached.onAwait { null }
-                    else onTimeout(DNS_HEDGE_DELAY_MS) { null }
+                    primary.stalledAdmission.onAwait { null }
+                    softReached.onAwait { null }
+                    if (network != null) onTimeout(DNS_HEDGE_DELAY_MS) { null }
                 }
                 if (!completedPrimary.isNullOrEmpty()) dnsAnswer(emptyList(), DnsSource.SYS_DEFAULT, null)
                 else resolveBackup(host, network, backupEnabled)
@@ -925,13 +993,24 @@ class OutboundConnector(
                 val first = select<List<InetAddress>?> {
                     primary.result.onAwait { it }
                     softReached.onAwait { null }
+                    primary.stalledAdmission.onAwait { null }
                 }
                 when {
                     first?.isNotEmpty() == true -> primaryAnswer(first)
                     first != null -> rescueAnswer(rescue.await())
                     else -> select {
                         primary.result.onAwait { p -> if (p.isNotEmpty()) primaryAnswer(p) else rescueAnswer(rescue.await()) }
-                        rescue.onAwait { rescueAnswer(it) }
+                        rescue.onAwait { backup ->
+                            // An empty rescue cannot win against a primary still waiting for
+                            // a slot. Once its own absolute admission deadline passes, retain
+                            // the previous fast failure rather than waiting for a hung lookup.
+                            if (!softReached.isCompleted && (backup.addrs.isEmpty() || primary.started.isCompleted)) {
+                                select {
+                                    primary.result.onAwait { p -> if (p.isNotEmpty()) primaryAnswer(p) else rescueAnswer(backup) }
+                                    softReached.onAwait { rescueAnswer(backup) }
+                                }
+                            } else rescueAnswer(backup)
+                        }
                     }
                 }
             } finally {
@@ -1001,18 +1080,51 @@ class OutboundConnector(
     }
 
     /** Every live query retains its real permit. Rescue keeps the original 1.5s budget. */
-    private suspend fun <T> dnsStep(timeoutMs: Long = DNS_STEP_TIMEOUT_MS, block: suspend () -> T): T? {
-        var admitted = dnsSlots.tryAcquire()
-        if (!admitted) { yieldRetainedDnsPrimaries(); admitted = dnsSlots.tryAcquire() }
-        if (!admitted) {
-            val n = dnsRejected.incrementAndGet()
-            currentCoroutineContext()[DnsLookupEvidence]?.systemBusy?.incrementAndGet()
-            throttledFileLog("dns-busy", "DNS inflight full ($DNS_MAX_INFLIGHT), failing fast; $n total")
-            return null
-        }
+    private suspend fun <T> dnsStep(timeoutMs: Long = DNS_STEP_TIMEOUT_MS, primary: PrimaryDnsQuery? = null,
+                                    block: suspend () -> T): T? {
         val start = System.nanoTime()
+        var admitted = false
         try {
-            if (dnsSlots.availablePermits() == 0) yieldRetainedDnsPrimaries()
+            admitted = dnsSlots.tryAcquire()
+            if (!admitted) { yieldRetainedDnsPrimaries(); admitted = dnsSlots.tryAcquire() }
+            val evidence = if (!admitted) currentCoroutineContext()[DnsLookupEvidence] else null
+            if (!admitted && primary != null) {
+                evidence?.systemBusy?.incrementAndGet()
+                dnsWaiting.incrementAndGet()
+                try {
+                    val progressAt = dnsSlots.revision
+                    withTimeoutOrNull(DNS_STEP_TIMEOUT_MS - (System.nanoTime() - start) / 1_000_000L) admission@{
+                        // Protect cold bursts without turning a stalled resolver into a
+                        // long FIFO. No turnover within the existing hedge interval keeps
+                        // the historical fast busy path. A moving queue still has the same
+                        // absolute 1.5 s bound even if other jobs repeatedly free slots.
+                        admitted = dnsSlots.tryAcquire()
+                        if (!admitted) {
+                            val moving = withTimeoutOrNull(DNS_ADMISSION_GRACE_MS) { dnsSlots.awaitProgress(progressAt) }
+                            if (moving == null) {
+                                primary.stalledAdmission.complete(Unit)
+                                val headroom = DNS_HEDGE_DELAY_MS - (System.nanoTime() - start) / 1_000_000L
+                                withTimeoutOrNull(headroom) { dnsSlots.awaitProgress(progressAt) }
+                                    ?: return@admission
+                            }
+                            dnsSlots.acquire()
+                            admitted = true
+                        }
+                    }
+                } finally { dnsWaiting.decrementAndGet() }
+                if (admitted) {
+                    evidence?.systemBusy?.decrementAndGet()
+                    dnsAdmittedAfterWait.incrementAndGet()
+                }
+            }
+            if (!admitted) {
+                val n = dnsRejected.incrementAndGet()
+                if (primary == null) evidence?.systemBusy?.incrementAndGet()
+                throttledFileLog("dns-busy", "DNS inflight full (${dnsSlots.configuredLimit}), admission unavailable; $n total")
+                return null
+            }
+            if (dnsSlots.availablePermits == 0) yieldRetainedDnsPrimaries()
+            primary?.started?.complete(Unit)
             val result = withTimeoutOrNull(timeoutMs) { block() }
             if (result == null) {
                 val n = dnsTimedOut.incrementAndGet()
@@ -1023,7 +1135,7 @@ class OutboundConnector(
             }
             return result
         } finally {
-            dnsSlots.release()
+            if (admitted) dnsSlots.release()
         }
     }
 
@@ -1087,6 +1199,9 @@ class OutboundConnector(
         val cacheMisses: Long = 0,
         val cacheExpired: Long = 0,
         val cacheEvicted: Long = 0,
+        val waitingForSlot: Int = 0,
+        val admittedAfterWait: Long = 0,
+        val limit: Int = com.mzstd.hxmyproxy.core.model.ProxySettings.DEFAULT_DNS_CONCURRENCY,
     )
 
     fun dnsStats(): DnsStats {
@@ -1097,7 +1212,7 @@ class OutboundConnector(
         return DnsStats(
             rejected = dnsRejected.get(),
             timedOut = dnsTimedOut.get(),
-            inflight = DNS_MAX_INFLIGHT - dnsSlots.availablePermits(),
+            inflight = dnsSlots.inUse, limit = dnsSlots.configuredLimit,
             cached = cache[0].toInt(),
             okCount = n,
             okAvgMs = if (n == 0L) 0 else dnsOkTotalMs.get() / n,
@@ -1108,6 +1223,7 @@ class OutboundConnector(
             dohCalls = dohCalls.get(),
             dohTimeouts = dohTimeouts.get(),
             cacheHits = cache[1], cacheMisses = cache[2], cacheExpired = cache[3], cacheEvicted = cache[4],
+            waitingForSlot = dnsWaiting.get(), admittedAfterWait = dnsAdmittedAfterWait.get(),
         )
     }
 
@@ -1117,9 +1233,9 @@ class OutboundConnector(
      * 而不是「这个域名解析不出来」，两者混为一谈会让这条路径变成又一个黑箱。
      */
     private suspend fun resolveOnOrEmpty(net: Network?, host: String, timeoutMs: Long = DNS_STEP_TIMEOUT_MS,
-                                       fresh: Boolean = false): List<InetAddress> =
+                                       fresh: Boolean = false, primary: PrimaryDnsQuery? = null): List<InetAddress> =
         try {
-            dnsStep(timeoutMs) {
+            dnsStep(timeoutMs, primary) {
                 DnsAddressSnapshot.capture(if (fresh) systemDns.resolveFresh(net, host) else systemDns.resolve(net, host),
                     if (fresh) "system-fresh" else "system-lookup", host,
                     net?.networkHandle, dnsGeneration.get())
@@ -1344,17 +1460,17 @@ class OutboundConnector(
                 )
             }
             run {
-                dialWithDnsRecovery(host, network, bypassVpn, trace,
-                    preferAlternate = { preferAlternateEgress(network, bypassVpn) && physicalFallback != null }) { addresses ->
-                    connectAnyChannel(orderAddresses(addresses, bypassVpn), port, network, bypassVpn)
+                dialWithDnsRecovery(host, port, network, bypassVpn, trace, peerOf = { (it.remoteAddress as InetSocketAddress).address },
+                    preferAlternate = { preferAlternateEgress(network, bypassVpn) && physicalFallback != null }) { candidates ->
+                    connectAnyChannelPrepared(candidates, port, network)
                 }
             }
-                .also {
+                .handoffAfter {
                     egressHealth.recordSuccess(healthAttempt)
                     trace?.connected(
                         host,
                         (it.remoteAddress as? InetSocketAddress)?.address?.hostAddress,
-                        port, network?.networkHandle,
+                        port, network?.networkHandle, tcp = true,
                     )
                     reportEgress(onEgress, network)
                     if (bypassVpn) DirectEgressFailures.recordSuccess(host)
@@ -1401,14 +1517,14 @@ class OutboundConnector(
                 val alt = physicalFallback
                     ?: throw ProxyException(e.error, "degrade-no-route")
                 val fallbackAttempt = egressHealth.beginAttempt(alt)
-                dialWithDnsRecovery(host, alt, false, trace) { addresses ->
-                    connectAnyChannel(orderAddresses(addresses), port, alt)
+                dialWithDnsRecovery(host, port, alt, false, trace, peerOf = { (it.remoteAddress as InetSocketAddress).address }) { candidates ->
+                    connectAnyChannelPrepared(candidates, port, alt)
                 }
-                    .also {
+                    .handoffAfter {
                         egressHealth.recordSuccess(fallbackAttempt)
                         trace?.connected(
                             host, (it.remoteAddress as? InetSocketAddress)?.address?.hostAddress,
-                            port, alt.networkHandle,
+                            port, alt.networkHandle, tcp = true,
                         )
                         reportEgress(onEgress, alt)
                     }
@@ -1480,9 +1596,13 @@ class OutboundConnector(
             if (pool.size >= MAX_HE_CANDIDATES) break
             if (address !in pool) pool.add(address)
         }
-        val firstIsV4 = allowed.first() is Inet4Address
-        val first = pool.filter { (it is Inet4Address) == firstIsV4 }
-        val second = pool.filter { (it is Inet4Address) != firstIsV4 }
+        return interleaveTcpFamilies(pool, allowed.first())
+    }
+
+    private fun interleaveTcpFamilies(pool: List<InetAddress>, preferred: InetAddress): List<InetAddress> {
+        val preferV4 = preferred is Inet4Address
+        val (first, second) = pool.partition { (it is Inet4Address) == preferV4 }
+        if (second.isEmpty()) return pool
         return buildList(pool.size) {
             for (i in 0 until maxOf(first.size, second.size)) {
                 first.getOrNull(i)?.let(::add)
@@ -1524,14 +1644,21 @@ class OutboundConnector(
         return keep.sorted().map { addrs[it] }           // 按原下标回填 ⇒ 顺序不变
     }
 
+    private fun checkedCandidates(addrs: List<InetAddress>, bypassVpn: Boolean): List<InetAddress> =
+        tcpCandidates(addrs, bypassVpn).ifEmpty {
+            throw ProxyException(if (addrs.isEmpty()) ProxyError.DnsFailure else denialFor(addrs))
+        }
+
     /**
      * Happy Eyeballs 交错并行连接：首个成功者胜出，其余在途连接立即关闭（中止其阻塞中的 connect）。
      * 全部失败抛最后一次错误；候选为空（DNS 空 / 全被护栏拦）抛对应错误。
      */
     /** 阻塞 [Socket] 版（HTTP 明文路径 / 现有调用）。出口分流靠 `network.socketFactory` 建已绑定 socket。 */
     internal suspend fun connectAny(addrs: List<InetAddress>, port: Int, network: Network? = null, bypassVpn: Boolean = false): Socket =
-        connectAnyGeneric(
-            addrs, port, bypassVpn,
+        connectAnyPrepared(checkedCandidates(addrs, bypassVpn), port, network)
+
+    private suspend fun connectAnyPrepared(candidates: List<InetAddress>, port: Int, network: Network?): Socket =
+        connectAnyGeneric(candidates, port,
             create = { network?.socketFactory?.createSocket() ?: Socket() },
             connect = { s, a -> s.tcpNoDelay = true; s.keepAlive = true; s.connect(a, ProxyTuning.CONNECT_TIMEOUT_MS) },
         )
@@ -1542,9 +1669,11 @@ class OutboundConnector(
      * Android SocketAdaptor 由 FileDescriptorHolderSocketImpl 持有 channel 的同一个 fd。
      * 绑定失败必须关闭尚未交接的 channel，并保留 IOException 让调用方回退到绑定出口的阻塞路径。
      */
-    internal suspend fun connectAnyChannel(addrs: List<InetAddress>, port: Int, network: Network?, bypassVpn: Boolean = false): SocketChannel {
-        return connectAnyGeneric(
-            addrs, port, bypassVpn,
+    internal suspend fun connectAnyChannel(addrs: List<InetAddress>, port: Int, network: Network?, bypassVpn: Boolean = false): SocketChannel =
+        connectAnyChannelPrepared(checkedCandidates(addrs, bypassVpn), port, network)
+
+    private suspend fun connectAnyChannelPrepared(candidates: List<InetAddress>, port: Int, network: Network?): SocketChannel {
+        return connectAnyGeneric(candidates, port,
             create = {
                 val ch = SocketChannel.open()
                 try {
@@ -1581,108 +1710,111 @@ class OutboundConnector(
      */
     @OptIn(ExperimentalCoroutinesApi::class)
     private suspend fun <S : Closeable> connectAnyGeneric(
-        addrs: List<InetAddress>,
+        attempts: List<InetAddress>,
         port: Int,
-        bypassVpn: Boolean,
         create: () -> S,
         connect: (S, InetSocketAddress) -> Unit,
     ): S {
-        var winner: S? = null
-        return try { coroutineScope {
-        val attempts = tcpCandidates(addrs, bypassVpn)
-        if (attempts.isEmpty()) {
-            throw ProxyException(if (addrs.isNotEmpty()) denialFor(addrs) else ProxyError.DnsFailure)
-        }
-        // tcpCandidates owns guard filtering, the unchanged bounded pool and DIRECT ordering.
-
-        val results = Channel<Outcome<S>>(Channel.UNLIMITED)
-        // inFlight 兼作锁对象；closed=注册闸门+清理标记：胜出/清理后置 true，使后到的尝试自行关闭而非连接。
-        val inFlight = ArrayList<S>()
-        val closed = AtomicBoolean(false)
-
-        // nextIdx / pending 仅在收集协程内访问 → 单线程，无需同步。
-        var nextIdx = 0
+        val context = currentCoroutineContext()
+        val pool = (connectDispatcher as? ExecutorCoroutineDispatcher)?.executor as? ThreadPoolExecutor
+        val events = Channel<DialEvent<S>>(Channel.UNLIMITED)
+        // The coordinator owns queued work and registered sockets up to handoff. A worker
+        // still in create()/bindSocket() must check this gate before it can start a dial.
+        val sockets = ArrayList<S>(attempts.size)
+        val finished = AtomicBoolean(false)
+        var queued: Runnable? = null
+        var nextIndex = 0
         var pending = 0
+        var nextStartNs: Long? = null
+        var winner: S? = null
 
-        fun launchNext() {
-            if (nextIdx >= attempts.size) return
-            val addr = attempts[nextIdx++]
+        fun submitNext() {
+            context.ensureActive()
+            val index = nextIndex++
+            val address = attempts[index]
             pending++
-            launch(connectDispatcher) {
-                val conn = try {
+            nextStartNs = null
+            val task = Runnable {
+                if (finished.get() || !context.isActive) return@Runnable
+                events.trySend(DialEvent.Started(index, System.nanoTime()))
+                val socket = try {
                     create()
                 } catch (e: Throwable) {
-                    // This failure is about channel binding, not a remote address. Preserve the
-                    // existing IOException fallback instead of converting it to ProxyException.
-                    if (e is ChannelBindingUnavailable) throw e
-                    if (!closed.get()) results.trySend(Outcome(null, mapConnectError(e)))
-                    return@launch
+                    if (e is ChannelBindingUnavailable) events.trySend(DialEvent.BindingFailed(e))
+                    else events.trySend(DialEvent.Failed(mapConnectError(e), false))
+                    return@Runnable
                 }
-                // 注册与"是否已收尾"判定同锁：收尾后才到的尝试直接放弃，杜绝落单连接逃过清理而泄漏 FD。
-                val registered = synchronized(inFlight) {
-                    if (closed.get()) false else { inFlight.add(conn); true }
+                val owned = synchronized(sockets) {
+                    if (finished.get() || !context.isActive) false else sockets.add(socket)
                 }
-                if (!registered) { conn.closeQuietly(); return@launch }
+                if (!owned) {
+                    socket.closeQuietly()
+                    return@Runnable
+                }
                 try {
-                    connect(conn, InetSocketAddress(addr, port))
-                    if (closed.get()) conn.closeQuietly() else results.trySend(Outcome(conn, null))
+                    connect(socket, InetSocketAddress(address, port))
+                    events.trySend(DialEvent.Connected(socket))
                 } catch (e: Throwable) {
-                    conn.closeQuietly()
-                    if (!closed.get()) results.trySend(Outcome(null, mapConnectError(e),
+                    if (synchronized(sockets) { sockets.remove(socket) }) socket.closeQuietly()
+                    events.trySend(DialEvent.Failed(mapConnectError(e),
                         e is SocketTimeoutException || e is NoRouteToHostException))
                 }
             }
+            queued = task
+            // Keep the original fixed worker pool. Submitting the Runnable itself lets
+            // stop/timeout/a winner remove it without waiting for an occupied thread.
+            if (pool != null) pool.execute(task)
+            else if (connectDispatcher.isDispatchNeeded(context)) connectDispatcher.dispatch(context, task)
+            else task.run()
         }
 
-        launchNext()
         var lastError: ProxyError = ProxyError.RemoteUnreachable
-        var allDialFailuresEligible = true
+        var recoveryEligible = true
         try {
-            // 仍有在途尝试或未起地址时继续；二者皆尽即所有候选失败 → 循环退出后抛错。
-            while (pending > 0 || nextIdx < attempts.size) {
-                // 还有未起地址：select 等结果或到点（select 保证已投递的结果不会被丢弃），到点则并行起下一个；
-                // 地址起完：纯等结果（必有在途，故不会永久阻塞）。
-                val outcome: Outcome<S>? = if (nextIdx < attempts.size) {
-                    select {
-                        results.onReceive { it }
-                        onTimeout(ProxyTuning.HE_ATTEMPT_DELAY_MS.toLong()) { null }
-                    }
-                } else {
-                    results.receive()
+            submitNext()
+            while (pending > 0) {
+                val due = nextStartNs
+                val event = if (due == null || nextIndex == attempts.size) events.receive()
+                else select<DialEvent<S>?> {
+                    events.onReceive { it }
+                    val remainingNs = (due - System.nanoTime()).coerceAtLeast(0L)
+                    onTimeout((remainingNs + 999_999L) / 1_000_000L) { null }
                 }
-                if (outcome == null) { launchNext(); continue }  // 到点仍无结果 → 并行起下一个
-                pending--
-                val conn = outcome.conn
-                if (conn != null) {
-                    synchronized(inFlight) {
-                        closed.set(true)
-                        inFlight.forEach { if (it !== conn) it.closeQuietly() }
-                        inFlight.clear()
+                when (event) {
+                    null -> submitNext()
+                    is DialEvent.Started -> if (event.index == nextIndex - 1) {
+                        queued = null
+                        nextStartNs = event.atNs + ProxyTuning.HE_ATTEMPT_DELAY_MS * 1_000_000L
                     }
-                    winner = conn
-                    return@coroutineScope conn
+                    is DialEvent.Connected -> {
+                        context.ensureActive()
+                        winner = event.socket
+                        return event.socket
+                    }
+                    is DialEvent.BindingFailed -> throw event.error
+                    is DialEvent.Failed -> {
+                        pending--
+                        lastError = event.error
+                        recoveryEligible = recoveryEligible && event.recoveryEligible
+                        if (queued == null && nextIndex < attempts.size) submitNext()
+                    }
                 }
-                outcome.error?.let { lastError = it }
-                allDialFailuresEligible = allDialFailuresEligible && outcome.recoveryEligible
-                launchNext()  // 失败立即补起下一个（RFC 8305：不必等满间隔）
             }
-            throw ProxyException(lastError, dnsRecoveryEligible = allDialFailuresEligible)
+            throw ProxyException(lastError, dnsRecoveryEligible = recoveryEligible)
         } finally {
-            // 兜底（throw / 取消）：标记收尾并关掉所有已注册在途连接；之后才注册的尝试见 closed=true 自行关闭。
-            synchronized(inFlight) {
-                if (!closed.get()) {
-                    closed.set(true)
-                    inFlight.forEach { it.closeQuietly() }
-                    inFlight.clear()
-                }
-            }
+            finished.set(true)
+            queued?.let { pool?.remove(it) }
+            val opened = synchronized(sockets) { sockets.toList().also { sockets.clear() } }
+            opened.forEach { if (it !== winner) it.closeQuietly() }
+            events.cancel()
         }
-        } } catch (e: Throwable) {
-            // coroutineScope can be cancelled while joining the already-closed losing attempts.
-            // Its successful value has not reached the caller yet, so we still own the winner.
-            winner?.closeQuietly()
-            throw e
-        }
+    }
+
+    private sealed interface DialEvent<out S> {
+        class Started(val index: Int, val atNs: Long) : DialEvent<Nothing>
+        class Connected<S>(val socket: S) : DialEvent<S>
+        class Failed(val error: ProxyError, val recoveryEligible: Boolean) : DialEvent<Nothing>
+        class BindingFailed(val error: ChannelBindingUnavailable) : DialEvent<Nothing>
     }
 
     private class ChannelBindingUnavailable(cause: Exception) :
@@ -1694,8 +1826,6 @@ class OutboundConnector(
         is NoRouteToHostException -> ProxyError.RemoteUnreachable
         else -> ProxyError.Unknown(e.message ?: "connect failed")
     }
-
-    private class Outcome<S>(val conn: S?, val error: ProxyError?, val recoveryEligible: Boolean = false)
 
     private class CachedAddrs(val answer: DnsAnswer, val atMs: Long)
 
@@ -1750,6 +1880,7 @@ class OutboundConnector(
          */
         private const val DNS_STEP_TIMEOUT_MS = 1_500L
         private const val DNS_PREEMPT_JOIN_MS = 100L
+        private const val DNS_ADMISSION_GRACE_MS = 250L
 
         /**
          * Preserve the historical 400ms threshold (1.27 introduced it as a conservative initial value).
@@ -1759,11 +1890,7 @@ class OutboundConnector(
 
         /** 成功解析耗时的分桶上界（ms）。最后一桶是 [DNS_OK_BUCKET_UPPER_MS.last, 超时) */
         private val DNS_OK_BUCKET_UPPER_MS = longArrayOf(20, 50, 100, 200, 400, 800, 1_200, 1_500, 3_000)
-        /**
-         * 同时在途系统查询上限；所有互援支路也计入。DoH 独立限制实际阻塞工作数。
-         */
-        private const val DNS_MAX_INFLIGHT = 12
-                /** 上游建连有界池线程数：connect 是短时阻塞操作，96 足以支撑首屏几十域名并发建连且硬限线程。 */
+        /** 上游建连有界池线程数：connect 是短时阻塞操作，96 足以支撑首屏几十域名并发建连且硬限线程。 */
         private const val CONNECT_THREADS = 96
         /** 单域名TCP候选上限；DIRECT的选择和起跑顺序见 [tcpCandidates]。 */
         private const val MAX_HE_CANDIDATES = 6

@@ -1,8 +1,12 @@
 package com.mzstd.hxmyproxy
 
 import com.mzstd.hxmyproxy.core.proxy.readAsciiLine
+import com.mzstd.hxmyproxy.core.proxy.HttpRequestInput
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.BufferedInputStream
+import java.io.ByteArrayInputStream
 import java.io.InputStream
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -12,12 +16,8 @@ import java.nio.channels.SocketChannel
 import kotlin.concurrent.thread
 
 /**
- * 握手路径读头部的成本：[readAsciiLine] 是**逐字节 `input.read()`**，
- * 而 `input` 是 `SocketChannel.socket().getInputStream()` —— 它不做用户态缓冲，
- * 于是**每一个字节都是一次 recv() 系统调用**。
- *
- * 这条路径每条连接都要走：CONNECT 请求行+头、明文 HTTP 的请求头、以及**上游响应头**。
- * 浏览器的请求头（含长 UA / Cookie）常在 300~1500 字节量级。
+ * Compare raw and buffered reads of the same headers, using actual socket channels.
+ * The handoff test separately checks the bytes owned by the CONNECT parser.
  */
 class HandshakeReadCostTest {
 
@@ -44,17 +44,34 @@ class HandshakeReadCostTest {
         append("\r\n")
     }.toByteArray(Charsets.ISO_8859_1)
 
-    @Test fun perByteSocketReadIsExpensive() {
+    @Test fun socketHeaderReadCost() {
         for ((name, head) in listOf("CONNECT(Chrome)" to chromeConnect, "明文 GET(带 Cookie)" to bigHeaders)) {
             val raw = bench(head, buffered = false)
             val buf = bench(head, buffered = true)
             println(
                 String.format(
-                    "%-22s %5d 字节  逐字节(现状) %8.1f us/头   加缓冲 %8.1f us/头   倍数 %5.1fx",
+                    "%-22s %5d bytes  raw %8.1f us/head  buffered %8.1f us/head  ratio %5.1fx",
                     name, head.size, raw, buf, raw / buf,
                 )
             )
         }
+    }
+
+    @Test fun headerReadsAreBatchedAndHandoffDoesNotReadMoreFromSocket() {
+        val payload = byteArrayOf(0, 10, 13, -1)
+        var reads = 0
+        val wire = object : ByteArrayInputStream(chromeConnect + payload) {
+            override fun read(): Int = error("Expected a bulk read")
+            override fun read(buf: ByteArray, off: Int, len: Int): Int {
+                reads++
+                return super.read(buf, off, len)
+            }
+        }
+        val input = HttpRequestInput(wire)
+        assertTrue(readHead(input) > 0)
+        assertArrayEquals(payload, input.takeBufferedBytes())
+        assertArrayEquals(byteArrayOf(), input.takeBufferedBytes())
+        assertEquals(1, reads)
     }
 
     /** 返回读一份头部的平均耗时（微秒）。 */
@@ -70,7 +87,7 @@ class HandshakeReadCostTest {
                 }
             }
             val base: InputStream = r.socket().getInputStream()
-            val inp = if (buffered) BufferedInputStream(base, 8 * 1024) else base
+            val inp = if (buffered) HttpRequestInput(base) else base
             repeat(200) { readHead(inp) }               // warmup
             val t0 = System.nanoTime()
             repeat(iters) { readHead(inp) }

@@ -1,0 +1,14 @@
+<en-US>
+• Switching a domain between Direct and Proxy now closes old connections so apps can use the new route.
+• Change the HTTP or SOCKS5 port, or turn one off, while the other keeps working.
+• Fewer DNS lookups fail when many sites open at once. Set the lookup limit in Settings → Egress → DNS (1–64, default 12).
+• Google push connections stay open longer while idle. Sharing resumes sooner when the VPN recovers.
+• In Activity, connection details show DNS and connection setup times.
+</en-US>
+<zh-CN>
+• 域名在直连和代理之间切换时，受影响的旧连接会关闭，应用重连后即可使用新的出口。
+• 修改 HTTP 或 SOCKS5 端口，或单独关闭其中一个入口时，另一个入口可继续传输。
+• 同时打开多个网站时，减少 DNS 查询因繁忙而失败的情况。可在「设置 → 出口 → DNS」调整并发查询上限（1–64，默认 12）。
+• Google 推送连接可在空闲时保持更久，减少重连。VPN 恢复可用后，共享也能更快恢复转发。
+• 访问记录新增 DNS 解析和连接建立耗时。
+</zh-CN>

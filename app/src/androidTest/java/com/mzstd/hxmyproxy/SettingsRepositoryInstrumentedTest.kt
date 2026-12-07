@@ -23,6 +23,28 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class SettingsRepositoryInstrumentedTest {
 
+    @Test fun dnsConcurrencyRoundTripsAndOlderBackupsUseTwelve() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val repo = SettingsRepository(context)
+        val original = repo.settings.first()
+        try {
+            repo.update { it.copy(maxConcurrentDnsQueries = 23) }
+            val saved = org.json.JSONObject(repo.exportJson())
+            val fields = saved.getJSONObject("settings")
+            val key = "max_concurrent_dns_queries"
+            assertEquals(23, fields.getJSONObject(key).getInt("v"))
+            repo.update { it.copy(maxConcurrentDnsQueries = 1) }
+            repo.importJson(saved.toString())
+            assertEquals(original.copy(maxConcurrentDnsQueries = 23), SettingsRepository(context).settings.first())
+            fields.getJSONObject(key).put("v", 8000)
+            repo.importJson(saved.toString())
+            assertEquals(64, repo.settings.first().maxConcurrentDnsQueries)
+            fields.remove(key)
+            repo.importJson(saved.toString())
+            assertEquals(original.copy(maxConcurrentDnsQueries = 12), repo.settings.first())
+        } finally { repo.update { original } }
+    }
+
     @Test fun legacyAllowDoesNotBecomeExplicitLocalProxyConsent() = runBlocking {
         val repo = SettingsRepository(ApplicationProvider.getApplicationContext<Context>())
         val original = repo.settings.first()

@@ -25,6 +25,8 @@ internal fun testConnector(
             (network?.getAllByName(host) ?: InetAddress.getAllByName(host)).toList()
         }
     },
+    dnsCacheClockMs: () -> Long = { System.nanoTime() / 1_000_000L },
 ): OutboundConnector = OutboundConnector(
     egressGuard, connectDispatcher, underlyingNetworkProvider, egressClassifier, egressHealth, systemDns,
+    dnsCacheClockMs = dnsCacheClockMs,
 )

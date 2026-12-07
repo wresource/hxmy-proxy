@@ -150,8 +150,8 @@ class RuntimeIssueRegressionTest {
         val f = Fixture(); f.initial = listOf(publicIp)
         f.connector.egressFallback = com.mzstd.hxmyproxy.core.model.EgressFallback.DEGRADE
         val slots = f.connector.javaClass.getDeclaredField("dnsSlots").apply { isAccessible = true }
-            .get(f.connector) as java.util.concurrent.Semaphore
-        slots.acquire(12)
+            .get(f.connector) as com.mzstd.hxmyproxy.core.proxy.DnsQuerySlots
+        repeat(12) { assertTrue(slots.tryAcquire()) }
         DirectEgressFailures.forget("busy-degrade.example")
         try {
             for (direct in listOf(false, true)) {
@@ -168,7 +168,7 @@ class RuntimeIssueRegressionTest {
             assertEquals(0, f.ordinary.get()); assertEquals(0, f.sockets.get())
             assertTrue(DirectEgressFailures.snapshot(1).none { it.host == "busy-degrade.example" })
             verify(exactly = 0) { f.provider.fallbackEgress(any()) }
-        } finally { slots.release(12); f.connector.cancelPendingDns() }
+        } finally { repeat(12) { slots.release() }; f.connector.cancelPendingDns() }
         f.connector.connect("after-busy.example", 443).use { assertEquals(publicIp, it.inetAddress) }
         f.connector.cancelPendingDns()
     }

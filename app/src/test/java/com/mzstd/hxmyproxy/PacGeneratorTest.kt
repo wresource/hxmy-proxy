@@ -39,6 +39,15 @@ class PacGeneratorTest {
         assertTrue(pac.contains("SOCKS5 192.168.1.34:1080; SOCKS 192.168.1.34:1080; DIRECT"))
     }
 
+    @Test fun pacFetchAddressIsPreferredWithinEachAvailableProtocol() {
+        val entries = listOf("192.168.50.1", "192.168.1.1").flatMap { ip -> listOf(
+            ProxyEntry(ip, 8090, ProxyProtocol.HTTP, "wifi"), ProxyEntry(ip, 1089, ProxyProtocol.SOCKS5, "wifi")) }
+        val contents = PacGenerator.generate(entries, localAddress = "192.168.1.1")
+        assertTrue(contents.contains("PROXY 192.168.1.1:8090; PROXY 192.168.50.1:8090; " +
+            "SOCKS5 192.168.1.1:1089; SOCKS5 192.168.50.1:1089; SOCKS 192.168.1.1:1089; SOCKS 192.168.50.1:1089; DIRECT"))
+        assertTrue(PacGenerator.generate(entries, localAddress = "192.0.2.2") == PacGenerator.generate(entries))
+    }
+
     @Test fun emptyEntriesIsDirect() {
         val pac = PacGenerator.generate(emptyList())
         assertTrue(pac.contains("return \"DIRECT\""))

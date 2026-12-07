@@ -27,6 +27,18 @@ class PacServerTest {
     private val res = Resources()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    @Test(timeout = 5000) fun pendingBusinessListenersReturnTemporaryUncacheablePacError() {
+        val s = PacServer(Dispatchers.IO, AllowAllAccessController, ConnectionRegistry(),
+            httpProxyPort = { null }, pacForLocalAddress = { null })
+        s.start(scope, 0, ProxyTestKit.loopback)
+        try {
+            val (head, body) = get(s, "/proxy.pac")
+            assertEquals(503, head.status)
+            assertEquals("no-store", head.value("Cache-Control"))
+            assertFalse(String(body).contains("DIRECT"))
+        } finally { s.stop() }
+    }
+
     @Test(timeout = 20000) fun metadataLimitsKeepTheNormalPacEndpointUsable() {
         val instance=server { "pac" }
         val attempts=listOf(

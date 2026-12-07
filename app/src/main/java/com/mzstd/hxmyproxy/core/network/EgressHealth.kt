@@ -4,10 +4,20 @@ import android.net.Network
 import com.mzstd.hxmyproxy.core.log.Ev
 import com.mzstd.hxmyproxy.core.log.FileLog
 import com.mzstd.hxmyproxy.core.log.LogCat
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import java.net.InetSocketAddress
+import java.net.Socket
 
 private const val TAG = "hxmyproxy"
 
@@ -45,7 +55,7 @@ private const val TAG = "hxmyproxy"
  */
 class EgressHealth(
     /** 探测某张网是否真的可用；可注入便于测试。默认实现见 [defaultProbe]。 */
-    private val probe: suspend (Network) -> Boolean = ::defaultProbe,
+    private val probe: (suspend (Network) -> Boolean)? = null,
     private val nowMs: () -> Long = android.os.SystemClock::elapsedRealtime,
 ) {
     private val lock = Any()
@@ -54,7 +64,38 @@ class EgressHealth(
     private val sidelined = HashMap<Long, Long>()
     private val lastProbeAt = HashMap<Long, Long>()
     /** 每个网络独立的探测票据；reset 后旧探测结果不能污染新一代状态。 */
-    private val probing = HashMap<Long, Any>()
+    private class ProbeRound {
+        val decided = CompletableDeferred<Unit>()
+        var decisionMade = false // guarded by lock
+        var job: Job? = null // guarded by lock
+        private val openSockets = HashSet<Socket>()
+        private var retired = false
+
+        /** Also covers a socketFactory that returns after cancellation. */
+        fun connect(net: Network, address: InetSocketAddress): Boolean = net.socketFactory.createSocket().use { socket ->
+            synchronized(openSockets) {
+                if (retired) return false
+                openSockets.add(socket)
+            }
+            try {
+                socket.connect(address, PROBE_TIMEOUT_MS)
+                true
+            } finally {
+                synchronized(openSockets) { openSockets.remove(socket) }
+            }
+        }
+
+        fun cancel() {
+            val pending = synchronized(openSockets) {
+                retired = true
+                openSockets.toList().also { openSockets.clear() }
+            }
+            decided.cancel()
+            job?.cancel()
+            pending.forEach { socket -> runCatching { socket.close() } }
+        }
+    }
+    private val probing = HashMap<Long, ProbeRound>()
 
     private var generation = Any()
     private val successRevision = HashMap<Long, Long>()
@@ -118,7 +159,7 @@ class EgressHealth(
     /** 同一网络单飞；失败后重新等待完整复检周期，取消不等于探测失败。 */
     suspend fun confirmOrSideline(net: Network, attempt: Attempt? = null) {
         val id = net.networkHandle
-        val ticket = Any()
+        val round = ProbeRound()
         val revision: Long
         synchronized(lock) {
             if (attempt != null && !current(attempt, id)) return
@@ -128,47 +169,90 @@ class EgressHealth(
             val next = sidelined[id]
             if (next != null && now < next) return
             if (next == null && lastProbeAt[id]?.let { now - it < PROBE_COOLDOWN_MS } == true) return
-            probing[id] = ticket
+            probing[id] = round
             lastProbeAt[id] = now
         }
-        try {
-            val ok = try {
-                probe(net)
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                false
-            }
+
+        fun decide(ok: Boolean) {
             val transition = synchronized(lock) {
-                if (probing[id] !== ticket || (successRevision[id] ?: 0L) != revision) return@synchronized null // reset 或后来的探测已接管
-                if (ok) {
-                    val restored = sidelined.remove(id) != null
-                    failures.remove(id)
-                    if (restored) "restored" else null
-                } else {
-                    val first = id !in sidelined
-                    sidelined[id] = nowMs() + RECHECK_MS
-                    if (first) "sidelined" else null
+                if (probing[id] !== round || round.decisionMade || round.job?.isActive != true) return
+                round.decisionMade = true
+                val valid = (successRevision[id] ?: 0L) == revision
+                // For an exhausted probe, remove the single-flight gate before callers
+                // resume. A successful round keeps the gate until all diagnostics finish.
+                if (!ok) probing.remove(id)
+                when {
+                    !valid -> null
+                    ok -> {
+                        failures.remove(id)
+                        if (sidelined.remove(id) != null) "restored" else null
+                    }
+                    else -> if (sidelined.put(id, nowMs() + RECHECK_MS) == null) "sidelined" else null
                 }
             }
+            round.decided.complete(Unit)
             when (transition) {
                 "restored" -> FileLog.w(TAG, "egress $id probe ok, restored")
                 "sidelined" -> FileLog.w(TAG, "egress $id probe failed - dropped, recheck in ${RECHECK_MS / 1000}s")
             }
-        } finally {
-            synchronized(lock) {
-                if (probing[id] === ticket) probing.remove(id)
+        }
+
+        // One owned round per network. Its remaining diagnostics can finish on their
+        // original bounded sockets after the caller has a positive reachability result.
+        val job = CoroutineScope(Dispatchers.IO).launch(start = CoroutineStart.LAZY) {
+            try {
+                val ok = probe?.invoke(net) ?: defaultProbe(net, round) { decide(true) }
+                decide(ok)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                decide(false)
             }
+        }
+        job.invokeOnCompletion {
+            synchronized(lock) { if (probing[id] === round) probing.remove(id) }
+            if (!round.decided.isCompleted) round.decided.cancel()
+        }
+        val start = synchronized(lock) {
+            if (probing[id] === round) { round.job = job; true } else false
+        }
+        if (!start) { job.cancel(); return }
+        job.start()
+        try {
+            round.decided.await()
+        } catch (cancel: CancellationException) {
+            // A reset retires this generation's results, not the requesting client's
+            // coroutine. The caller will re-read the new health state after this method.
+            if (round.decided.isCancelled) {
+                currentCoroutineContext().ensureActive()
+                return
+            }
+            synchronized(lock) { if (probing[id] === round) probing.remove(id) }
+            round.cancel()
+            throw cancel
         }
     }
 
-    fun reset() = synchronized(lock) {
-        generation = Any()
-        successRevision.clear()
-        failures.clear()
-        sidelined.clear()
-        lastProbeAt.clear()
-        probing.clear()
+    /** Retire diagnostic tails on OFF as well as probes that have not reached a decision.
+     * A new sharing session may keep the existing health state until the normal recheck. */
+    fun cancelProbes() {
+        val rounds = synchronized(lock) { retireProbesLocked() }
+        rounds.forEach(ProbeRound::cancel)
+    }
+
+    private fun retireProbesLocked(): List<ProbeRound> =
+        probing.values.toList().also { probing.clear() }
+
+    fun reset() {
+        val rounds = synchronized(lock) {
+            generation = Any()
+            successRevision.clear()
+            failures.clear()
+            sidelined.clear()
+            lastProbeAt.clear()
+            retireProbesLocked()
+        }
+        rounds.forEach(ProbeRound::cancel)
     }
 
     companion object {
@@ -250,23 +334,18 @@ class EgressHealth(
          * 连 Google 的连通性检测失败所致。我们的判据不依赖单一厂商(任一成功即通)，
          * 但只有把逐目标结果记下来，这一点才是**可验证的**而不是口头保证。
          */
-        suspend fun defaultProbe(net: Network): Boolean = kotlinx.coroutines.withContext(
-            kotlinx.coroutines.Dispatchers.IO,
-        ) {
+        private suspend fun defaultProbe(net: Network, round: ProbeRound, onSuccess: () -> Unit): Boolean = coroutineScope {
             // **并行**：原来是串行 map，且不因某个目标成功而短路（逐目标记结果是刻意的）。
             // 目标集扩到 5 个之后串行最坏要 5×2s = 10 秒，而这段时间里业务全在等判定。
-            // 并行后总耗时 = 最慢的那个（PROBE_TIMEOUT_MS 封顶 2 秒），逐目标结果照样拿得到。
+            // A confirmed TCP success releases business traffic; the complete result vector is still logged.
             val results = coroutineScope {
                 PROBE_TARGETS.map { (ip, port) ->
                     async {
                         val t0 = System.nanoTime()
-                        val ok = runCatching {
-                            net.socketFactory.createSocket().use { s ->
-                                s.connect(InetSocketAddress(ip, port), PROBE_TIMEOUT_MS)
-                                true
-                            }
-                        }.getOrDefault(false)
-                        Triple(ip, ok, (System.nanoTime() - t0) / 1_000_000L)
+                        val ok = runCatching { round.connect(net, InetSocketAddress(ip, port)) }.getOrDefault(false)
+                        val costMs = (System.nanoTime() - t0) / 1_000_000L
+                        if (ok) onSuccess()
+                        Triple(ip, ok, costMs)
                     }
                 }.awaitAll()
             }

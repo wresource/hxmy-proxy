@@ -477,6 +477,7 @@ class SettingsRepository @Inject constructor(
         val LIM_PER_CLIENT = intPreferencesKey("lim_per_client")
         val LIM_PARALLEL = intPreferencesKey("lim_parallel")
         val LIM_BUFFER = intPreferencesKey("lim_buffer")
+        val KEEP_PUSH = booleanPreferencesKey("keep_push_connections")
         val LIM_IDLE = intPreferencesKey("lim_idle")
         val LANGUAGE = stringPreferencesKey("language")
         val THEME_MODE = stringPreferencesKey("theme_mode")
@@ -495,6 +496,7 @@ class SettingsRepository @Inject constructor(
         val USER_DIRECT_JSON = stringPreferencesKey("user_direct_rules_json")    // 带启用状态的条目列表
         val USER_REJECT_JSON = stringPreferencesKey("user_reject_rules_json")
         val BACKUP_DNS = booleanPreferencesKey("backup_dns_enabled")
+        val DNS_CONCURRENCY = intPreferencesKey("max_concurrent_dns_queries")
         val REJECTED_GROUPS = stringSetPreferencesKey("rejected_groups")
         val RULE_SUBS = stringSetPreferencesKey("rule_subscription_urls")
         val RULE_STORAGE_VERSION = intPreferencesKey("rule_storage_version")
@@ -541,10 +543,12 @@ class SettingsRepository @Inject constructor(
             egressFallback = this[EGRESS_FALLBACK]?.let { runCatching { com.mzstd.hxmyproxy.core.model.EgressFallback.valueOf(it) }.getOrNull() } ?: d.egressFallback,
             cellularEgressConfirmed = this[CELLULAR_EGRESS_CONFIRMED] ?: d.cellularEgressConfirmed,
             backupDnsEnabled = this[BACKUP_DNS] ?: d.backupDnsEnabled,
+            maxConcurrentDnsQueries = (this[DNS_CONCURRENCY] ?: d.maxConcurrentDnsQueries).coerceIn(ProxySettings.DNS_CONCURRENCY_RANGE),
             authEnabled = this[AUTH] ?: d.authEnabled,
             blockPrivateLanEgress = LocalNetworkProxyPreference.isBlocked(this[ALLOW_LOCAL_TARGETS], this[BLOCK_PRIVATE]),
             preset = this[PRESET]?.let { runCatching { PerformancePreset.valueOf(it) }.getOrNull() } ?: d.preset,
             limits = limits,
+            keepPushConnections = this[KEEP_PUSH] ?: (this[PRESET] != PerformancePreset.CUSTOM.name),
             language = this[LANGUAGE]?.let { runCatching { AppLanguage.valueOf(it) }.getOrNull() } ?: d.language,
             themeMode = this[THEME_MODE]?.let { runCatching { ThemeMode.valueOf(it) }.getOrNull() } ?: d.themeMode,
             hiddenTabs = this[HIDDEN_TABS] ?: d.hiddenTabs,
@@ -582,6 +586,7 @@ class SettingsRepository @Inject constructor(
         prefs[EGRESS_FALLBACK] = egressFallback.name
         prefs[CELLULAR_EGRESS_CONFIRMED] = cellularEgressConfirmed
         prefs[BACKUP_DNS] = backupDnsEnabled
+        prefs[DNS_CONCURRENCY] = maxConcurrentDnsQueries.coerceIn(ProxySettings.DNS_CONCURRENCY_RANGE)
         prefs[AUTH] = authEnabled
         prefs[BLOCK_PRIVATE] = blockPrivateLanEgress
         prefs[ALLOW_LOCAL_TARGETS] = !blockPrivateLanEgress
@@ -591,6 +596,7 @@ class SettingsRepository @Inject constructor(
         prefs[LIM_PARALLEL] = limits.relayParallelism
         prefs[LIM_BUFFER] = limits.relayBufferBytes
         prefs[LIM_IDLE] = limits.idleTimeoutSeconds
+        prefs[KEEP_PUSH] = keepPushConnections
         prefs[LANGUAGE] = language.name
         prefs[THEME_MODE] = themeMode.name
         prefs[HIDDEN_TABS] = hiddenTabs

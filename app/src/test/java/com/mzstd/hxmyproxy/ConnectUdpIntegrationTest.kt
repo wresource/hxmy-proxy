@@ -77,7 +77,7 @@ class ConnectUdpIntegrationTest {
             { auth }, { ConnectionLimits(idleTimeoutSeconds = 2) }, Dispatchers.IO, accounting = accounting,
             ruleEngine = rules, udpSession = session)
         val port: Int
-        init { server.start(scope, 0); port = ProxyTestKit.awaitPort(server) }
+        init { server.start(scope, 0, address); port = ProxyTestKit.awaitPort(server) }
         fun socket() = Socket(address, port).apply { soTimeout = 3000; tcpNoDelay = true }
         fun capabilities(authHeader: String = ""): Pair<Int, String> = socket().use { s ->
             s.getOutputStream().write("GET /__hxmyproxy/capabilities HTTP/1.1\r\nHost: test\r\n$authHeader\r\n".toByteArray())
@@ -87,12 +87,13 @@ class ConnectUdpIntegrationTest {
             assertEquals(1, Regex("(?i)content-type:").findAll(head).count())
             head.substringAfter(' ').substringBefore(' ').toInt() to String(body)
         }
-        fun upgrade(peerPort: Int, host: String = "echo.example", token: String? = session.id, authHeader: String = ""): Pair<Socket, String> {
+        fun upgrade(peerPort: Int, host: String = "echo.example", token: String? = session.id, authHeader: String = "",
+                    initialBytes: ByteArray = byteArrayOf()): Pair<Socket, String> {
             val s = socket()
             val request = "GET /.well-known/masque/udp/$host/$peerPort/ HTTP/1.1\r\nHost: test\r\nConnection: Upgrade\r\nUpgrade: connect-udp\r\nCapsule-Protocol: ?1\r\n" +
                 (token?.let { "X-HxmyProxy-Session: $it\r\n" } ?: "") + authHeader + "\r\n"
             try {
-                s.getOutputStream().write(request.toByteArray())
+                s.getOutputStream().write(request.toByteArray() + initialBytes)
                 return s to headers(s)
             } catch (failure: Throwable) { s.close(); throw failure }
         }
@@ -102,6 +103,29 @@ class ConnectUdpIntegrationTest {
             assertEquals(0, session.reactor.activeFlows); assertEquals(0, session.reactor.bufferedBytes)
             assertEquals(opened.get(), closed.get())
         }
+    }
+
+    @Test(timeout = 15000) fun upgradeCarriesCoalescedCapsulesAndAPartialNextFrame() {
+        Peer().use { peer -> Fixture().use { fixture ->
+            val small = (1..24).map { byteArrayOf(it.toByte()) }
+            val last = ByteArray(5000) { it.toByte() }
+            fun frame(bytes: ByteArray): ByteArray = UdpCapsuleEncoder.datagram(bytes).bytes.let { buf ->
+                ByteArray(buf.remaining()).also { buf.get(it) }
+            }
+            val tail = frame(last)
+            val prefix = ByteArrayOutputStream().apply {
+                small.forEach { write(frame(it)) }
+                write(tail, 0, 10)
+            }.toByteArray()
+            val (client, head) = fixture.upgrade(peer.socket.localPort, initialBytes = prefix)
+            client.use {
+                assertTrue(head.startsWith("HTTP/1.1 101"))
+                small.forEach { assertArrayEquals(it, receive(client)) }
+                client.getOutputStream().write(tail, 10, tail.size - 10)
+                assertArrayEquals(last, receive(client))
+                assertEquals(small.size + 1, peer.packets.get())
+            }
+        } }
     }
 
     private fun headers(socket: Socket): String {

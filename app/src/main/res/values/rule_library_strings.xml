@@ -100,7 +100,7 @@
     <string name="rl_save_confirm">Confirm and save</string>
     <string name="rl_saved">Rules saved</string>
     <string name="rl_saved_count">Saved: %1$d · Existing targets kept: %2$d</string>
-    <string name="rl_new_connections">Changes apply to new connections. Retry from your client to check the result.</string>
+    <string name="rl_new_connections">When a rule changes the route, the old connection closes. Reload the page if your client does not retry.</string>
     <string name="rl_view_imported">View imported rules</string>
     <string name="rl_continue_import">Import another file</string>
     <string name="rl_import_failed">Import could not be completed</string>

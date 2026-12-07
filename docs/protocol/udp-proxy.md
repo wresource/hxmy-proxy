@@ -55,7 +55,10 @@ path. Empty UDP payloads are valid. Unknown capsule types/contexts are skipped
 with bounded memory/work; malformed/truncated frames close the carrier.
 
 `GET /__hxmyproxy/capabilities` is an optional, authenticated discovery endpoint.
-Its `session_id` changes when sharing/listeners restart. A client may supply
+In 1.5.1 the HTTP and SOCKS listeners share a capability session. Changing one port
+or switching off one listener keeps the session while another data listener remains enabled.
+Check the current advertised ports and features. Stopping all data listeners, restarting
+sharing or performing a full service reset creates a new session on the next start. A client may supply
 `X-HxmyProxy-Session`; if supplied, an empty, duplicate or stale value is rejected
 with 409 before DNS/socket allocation. Absence is accepted. The companion Mac
 adapter uses this extension; a generic client need not.

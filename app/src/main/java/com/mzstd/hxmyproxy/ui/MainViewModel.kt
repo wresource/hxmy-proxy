@@ -263,6 +263,8 @@ class MainViewModel @Inject constructor(
     fun setCustomLimits(limits: ConnectionLimits) =
         update { it.copy(preset = PerformancePreset.CUSTOM, limits = limits.coerced()) }
 
+    fun setKeepPushConnections(v: Boolean) = update { it.copy(keepPushConnections = v) }
+
     fun setHttpEnabled(v: Boolean) = update { it.copy(httpEnabled = v) }
     fun setSocksEnabled(v: Boolean) = update { it.copy(socksEnabled = v) }
     fun setPacEnabled(v: Boolean) = update { it.copy(pacEnabled = v) }
@@ -570,6 +572,9 @@ class MainViewModel @Inject constructor(
         onDone(runCatching { settingsRepository.importJson(json) })
     }
     fun setBackupDnsEnabled(v: Boolean) = update { it.copy(backupDnsEnabled = v) }
+    fun setMaxConcurrentDnsQueries(limit: Int) = update {
+        it.copy(maxConcurrentDnsQueries = limit.coerceIn(ProxySettings.DNS_CONCURRENCY_RANGE))
+    }
 
     /** 备用 DNS(DoH)走哪张网。见 [com.mzstd.hxmyproxy.core.model.DohEgressChoice]。 */
     fun setDohEgressChoice(c: com.mzstd.hxmyproxy.core.model.DohEgressChoice) =

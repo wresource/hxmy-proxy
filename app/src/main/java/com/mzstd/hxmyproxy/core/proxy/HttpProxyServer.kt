@@ -66,6 +66,7 @@ class HttpProxyServer(
     private val echoMessages:EchoMessageQuery? = null,
     /** The applied phone policy, not a companion-owned preference. */
     private val proxyLocalTargets: (() -> Boolean)? = null,
+    private val keepPushConnections: () -> Boolean = { true },
 ) : TcpProxyServerBase(ProxyProtocol.HTTP, acceptDispatcher, accessController, registry, accounting) {
 
     override suspend fun handle(channel: SocketChannel, tracker: TrafficAccounting.ConnTracker?) = handleHttp(channel,tracker)
@@ -77,7 +78,9 @@ class HttpProxyServer(
     private suspend fun handleHttp(channel: SocketChannel, tracker: TrafficAccounting.ConnTracker?,
                                   firstByte:Int?=null,controlOnly:Boolean=false,traceProtocol:String="HTTP") {
         val client = channel.socket()   // 握手期阻塞流（channel 为 blocking 模式）
-        val input = if(firstByte==null)client.getInputStream() else SequenceInputStream(ByteArrayInputStream(byteArrayOf(firstByte.toByte())),client.getInputStream())
+        val source = client.getInputStream()
+        val input = HttpRequestInput(if (firstByte == null) source else
+            SequenceInputStream(ByteArrayInputStream(byteArrayOf(firstByte.toByte())), source))
         val output = client.getOutputStream()
         val auth = authProvider()
         var first = true
@@ -142,12 +145,12 @@ class HttpProxyServer(
             if(controlOnly){writeStatus(output,404,"Not Found");return}
             if (target.startsWith(ConnectUdpProtocol.UDP_PREFIX)) {
                 if (parts.size != 3) { writeStatus(output, 400, "Bad Request"); return }
-                handleUdp(channel, output, method, target, version, headers, tracker, authorizationEpoch)
+                handleUdp(channel, output, method, target, version, headers, tracker, authorizationEpoch, input)
                 return
             }
 
             if (method.equals("CONNECT", ignoreCase = true)) {
-                handleConnect(channel, output, target, tracker) // 盲隧道，终结本连接
+                handleConnect(channel, output, target, tracker, input) // 盲隧道，终结本连接
                 return
             }
             val keepAlive = forwardPlainHttp(client, input, output, method, target, version, headers, tracker)
@@ -275,6 +278,7 @@ class HttpProxyServer(
         client: SocketChannel, output: OutputStream, method: String, path: String, version: String,
         headers: List<Pair<String, String>>, tracker: TrafficAccounting.ConnTracker?,
         authorizationEpoch: Long?,
+        input: HttpRequestInput,
     ) {
         val target = ConnectUdpProtocol.target(path)
         if (target == null || !ConnectUdpProtocol.validUpgrade(method, version, headers)) {
@@ -366,7 +370,7 @@ class HttpProxyServer(
                         client.configureBlocking(false)
                         handedToRelay = true
                         session.reactor.relay(client, prepared.endpoint, lease, limitsProvider().idleTimeoutSeconds * 1000L,
-                            target.host, trace,
+                            target.host, trace, initialClientBytes = input.takeBufferedBytes(),
                             policyValid = { (ruleEngine?.decideDetailed(target.host, client.socket().inetAddress)?.action ?: RuleAction.PROXY) == action },
                             onTraffic = tracker?.let { it::add } ?: onTraffic,
                             onFirstReply = {
@@ -390,20 +394,21 @@ class HttpProxyServer(
         }
     }
 
-    private suspend fun handleConnect(channel: SocketChannel, output: OutputStream, target: String, tracker: TrafficAccounting.ConnTracker?) {
+    private suspend fun handleConnect(channel: SocketChannel, output: OutputStream, target: String,
+                                      tracker: TrafficAccounting.ConnTracker?, input: HttpRequestInput) {
         val clientPort = channel.socket().port
         val hp = HttpParsing.parseHostPort(target) ?: run { writeStatus(output, 400, "Bad Request"); return }
         Log.i("hxmyproxy", "CONNECT -> ${hp.first}:${hp.second}")
         val trace = RequestTrace.open("HTTP", clientPort)
-        return requestBoundary(trace, hp.first, output, onFailure = { writable, error ->
+        return tcpRequestBoundary(ruleEngine, channel.socket(), trace, hp.first, output, onFailure = { writable, error ->
             if (writable != null) {
                 val failure = error as? ProxyException
                 writeStatus(writable, failure?.error?.httpStatus ?: 500, failure?.error?.httpReason ?: "Internal Server Error",
                     *(failure?.diagnosticHeaders() ?: emptyArray()))
             }
             Unit
-        }) { output ->
-            val decision = ruleEngine?.decideDetailed(hp.first, channel.socket().inetAddress)?.also { logDecision("CONNECT", hp.first, it) }
+        }) { output, decision, route ->
+            decision?.let { logDecision("CONNECT", hp.first, it) }
             val action = decision?.action
             // **PROXY 也记**：logDecision 对 PROXY 直接 return，导致绝大多数流量走了哪条路完全不可见，
             // 排障时只能靠推测（此前已因此误判过一次方向）。
@@ -455,14 +460,16 @@ class HttpProxyServer(
                 if (upstreamCh != null) {
                     // relay 挂起至隧道结束；调用前的回复、模式切换及取消也归这个所有权范围。
                     upstreamCh.use {
+                        route?.attach(upstreamCh)
                         output.write("HTTP/1.1 200 Connection established\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
                         output.flush()
                         channel.configureBlocking(false)            // 切非阻塞交给 reactor（握手已完成）
                         upstreamCh.configureBlocking(false)
-                        nioReactor.relay(
-                            channel, upstreamCh, limits.relayBufferBytes, limits.idleTimeoutSeconds * 1000,
-                            host = hp.first, trace = trace, onTraffic = onBytes,
-                        )
+                        val baseIdle = limits.idleTimeoutSeconds * 1000
+                        relay.withTunnelIdle(hp.first, hp.second, channel.socket().inetAddress, baseIdle, keepPushConnections()) { quietIdle ->
+                            nioReactor.relay(channel, upstreamCh, limits.relayBufferBytes, baseIdle, quietIdle,
+                                hp.first, trace, onBytes, initialClientBytes = input.takeBufferedBytes())
+                        }
                     }
                     return
                 }
@@ -504,12 +511,16 @@ class HttpProxyServer(
                 return
             }
             upstream.use {
+                route?.attach(upstream)
                 output.write("HTTP/1.1 200 Connection established\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
                 output.flush()
                 val client = channel.socket()
                 client.soTimeout = 0
-                relay.relay(client, upstream, limits.relayBufferBytes, limits.idleTimeoutSeconds * 1000, relayDispatcher, onBytes,
-                    host = hp.first, trace = trace)
+                val baseIdle = limits.idleTimeoutSeconds * 1000
+                relay.withTunnelIdle(hp.first, hp.second, client.inetAddress, baseIdle, keepPushConnections()) { quietIdle ->
+                    relay.relay(client, upstream, limits.relayBufferBytes, baseIdle, relayDispatcher, onBytes,
+                        host = hp.first, trace = trace, initialClientBytes = input.takeBufferedBytes(), quietIdleMillis = quietIdle)
+                }
             }
         }
     }
@@ -540,15 +551,15 @@ class HttpProxyServer(
         }
 
         val trace = RequestTrace.open("HTTP", client.port)
-        return requestBoundary(trace, host, output, onFailure = { writable, error ->
+        return tcpRequestBoundary(ruleEngine, client, trace, host, output, onFailure = { writable, error ->
             if (writable != null) {
                 val failure = error as? ProxyException
                 writeStatus(writable, failure?.error?.httpStatus ?: 500, failure?.error?.httpReason ?: "Internal Server Error",
                     *(failure?.diagnosticHeaders() ?: emptyArray()))
             }
             false
-        }) { output ->
-            val decision = ruleEngine?.decideDetailed(host, client.inetAddress)?.also { logDecision("HTTP", host, it) }
+        }) { output, decision, route ->
+            decision?.let { logDecision("HTTP", host, it) }
             val action = decision?.action
             trace.rule(host, action ?: RuleAction.PROXY, decision?.src)
             Log.i("hxmyproxy", "RULE HTTP $host -> ${action ?: RuleAction.PROXY}")
@@ -595,14 +606,15 @@ class HttpProxyServer(
             var closeWhy = "http-done"
             var responseStarted = false
             var requestBodyComplete = false
-            runCatching { trace.relayStarted(client, upstream) }
             try {
+                route?.attach(upstream)
+                runCatching { trace.relayStarted(client, upstream) }
                 val limits = limitsProvider()
                 val buf = ByteArray(limits.relayBufferBytes.coerceAtLeast(8 * 1024))
                 val idle = (limits.idleTimeoutSeconds * 1000).coerceAtLeast(1000)
                 upstream.soTimeout = idle
                 val upOut = upstream.getOutputStream()
-                val upIn = upstream.getInputStream()
+                val upIn = upstream.getInputStream().buffered()
 
                 // 1) 请求行 + 头 → 上游（origin-form + 保留 Host + 剥 hop-by-hop/Proxy-* + 对上游强制 close）
                 val sb = StringBuilder()
@@ -668,6 +680,7 @@ class HttpProxyServer(
                 throw e
             } catch (e: Throwable) {
                 if (e !is IOException) { closeWhy = "internal-error"; throw e }
+                currentCoroutineContext().ensureActive()
                 Log.w("hxmyproxy", "HTTP forward error $host:$port: ${e.message}")
                 FileLog.w("hxmyproxy", "HTTP forward error $host:$port", e)
                 closeWhy = "http-error"

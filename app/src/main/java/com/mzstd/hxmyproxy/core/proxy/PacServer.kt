@@ -11,26 +11,30 @@ import java.nio.channels.SocketChannel
 
 /**
  * 极简 HTTP 服务，承载三条路由：
- * - `GET /proxy.pac` — PAC（MIME `application/x-ns-proxy-autoconfig`），内容由 [pacProvider] 动态生成。
+ * - `GET /proxy.pac` — PAC（MIME `application/x-ns-proxy-autoconfig`），内容由 [pacForLocalAddress] 动态生成。
  * - `GET /`、`/setup` — 扫码配置落地页（按 User-Agent 分发各端引导，见 [SetupPageGenerator]）。
  * - `GET /hxmy.mobileconfig?ssid=…` — Apple 配置描述文件（为指定 Wi-Fi 设自动代理）。
  *
  * 落地页/描述文件里引用的回链「基址」直接取**本次连接的本机地址**（扫码设备正是连到它），
  * 故多接口下也总是给出可达地址；无需额外注入 base provider。
  */
-class PacServer(
+class PacServer internal constructor(
     ioDispatcher: CoroutineDispatcher,
     accessController: AccessController,
     registry: ConnectionRegistry,
     /** HTTP 代理端口提供者：HTTP 启用时返回端口、否则 null。非 null → iPhone 描述文件用 Manual HTTP（免 PAC，最稳）。 */
-    private val httpProxyPort: () -> Int? = { null },
-    private val pacProvider: () -> String,
+    private val httpProxyPort: () -> Int?,
+    private val pacForLocalAddress: (String?) -> String?,
 ) : TcpProxyServerBase(ProxyProtocol.PAC, ioDispatcher, accessController, registry) {
+
+    constructor(ioDispatcher: CoroutineDispatcher, accessController: AccessController, registry: ConnectionRegistry,
+                httpProxyPort: () -> Int? = { null }, pacProvider: () -> String) :
+        this(ioDispatcher, accessController, registry, httpProxyPort, { _: String? -> pacProvider() })
 
     override suspend fun handle(channel: SocketChannel, tracker: TrafficAccounting.ConnTracker?) {
         val client = channel.socket()   // 握手期阻塞流（channel 为 blocking 模式）
         client.soTimeout = ProxyTuning.HANDSHAKE_TIMEOUT_MS
-        val input = client.getInputStream()
+        val input = client.getInputStream().buffered()
         val output = client.getOutputStream()
 
         val requestLine = try { readAsciiLine(input) }
@@ -74,7 +78,13 @@ class PacServer(
 
         when (path) {
             "/proxy.pac" -> {
-                val body = pacProvider().toByteArray(Charsets.UTF_8)
+                val script = pacForLocalAddress(ip)
+                if (script == null) {
+                    writeResponse(output, 503, "Service Unavailable", "text/plain; charset=utf-8",
+                        "Proxy listeners are not ready".toByteArray(), cacheControl = "no-store")
+                    return
+                }
+                val body = script.toByteArray(Charsets.UTF_8)
                 // 给 PAC 明确缓存语义：iOS 对无 Cache-Control 的 PAC 可能在每个网络事件反复 fetch，
                 // 放大「某次 fetch 撞上不可达就超时」的概率；max-age 让其缓存一小段，降低撞窗口频率。
                 writeResponse(

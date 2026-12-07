@@ -16,6 +16,7 @@ import com.mzstd.hxmyproxy.core.log.LogCat
 import com.mzstd.hxmyproxy.core.model.DirectEgressChoice
 import com.mzstd.hxmyproxy.core.model.EgressNetworkChoice
 import com.mzstd.hxmyproxy.core.model.EgressStatus
+import com.mzstd.hxmyproxy.core.stats.EgressKind
 
 /**
  * 多网络出口提供者：同时持有 WiFi / 蜂窝 / 以太网(含 USB 网卡) / VPN 各自的 [Network] 句柄，
@@ -90,6 +91,16 @@ class UnderlyingNetworkProvider(context: Context) {
     }
 
     fun directEgressChoice(): DirectEgressChoice = directChoice
+
+    /** Match the socket's actual Network, not a configured choice. All physical requests
+     * require NOT_VPN. Unknown/lost handles still need a platform capabilities lookup. */
+    internal fun observedEgressKind(network: Network): EgressKind? = when (network) {
+        vpnNet -> EgressKind.VPN
+        wifiNet -> EgressKind.WIFI
+        cellularNet -> EgressKind.CELLULAR
+        ethernetNet -> EgressKind.ETHERNET
+        else -> null
+    }
 
     /** Cached callback state only; error logging must not perform telephony binder calls. */
     fun availablePhysicalTransports(): List<DirectEgressChoice> = priority.filter { handleOf(it) != null }

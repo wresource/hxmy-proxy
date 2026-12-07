@@ -97,7 +97,7 @@
     <string name="rl_save_confirm">确认保存</string>
     <string name="rl_saved">规则已保存</string>
     <string name="rl_saved_count">已保存%1$d条 · 保留已有同目标%2$d条</string>
-    <string name="rl_new_connections">修改作用于新连接。请在客户端重试，以实际访问结果为准。</string>
+    <string name="rl_new_connections">生效的规则会断开需要换路的连接。如果客户端没有自动重试，可刷新页面。</string>
     <string name="rl_view_imported">查看已导入规则</string>
     <string name="rl_continue_import">继续导入</string>
     <string name="rl_import_failed">导入未完成</string>

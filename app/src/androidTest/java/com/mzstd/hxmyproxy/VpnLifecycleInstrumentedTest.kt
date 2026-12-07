@@ -26,10 +26,19 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.File
 import java.io.InputStream
+import java.io.DataInputStream
+import java.net.InetAddress
 import java.net.Socket
 import java.net.ServerSocket
+import java.net.InetSocketAddress
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.security.KeyStore
+import java.security.MessageDigest
+import java.security.cert.CertificateFactory
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.TrustManagerFactory
 import kotlin.coroutines.CoroutineContext
 
 /** 真实VpnService/TUN/Network及HTTP/NIO，本地受控TCP对端；不代表外部VPN或无线射频。 */
@@ -65,16 +74,27 @@ class VpnLifecycleInstrumentedTest {
             connector, RelayEngine(), { NoAuthAuthenticator }, { ConnectionLimits() }, relayDispatcher,
             accounting = TrafficAccounting(), nioReactor = reactor, useNioRelay = true)
         private var server = makeServer()
+        val httpPort get() = requireNotNull(server.boundPort.value)
+        private var socks: Socks5ProxyServer? = null
+        fun startSocks(): Int {
+            val listener = Socks5ProxyServer(Dispatchers.IO, AllowAllAccessController, registry, connector, RelayEngine(),
+                { NoAuthAuthenticator }, { ConnectionLimits() }, relayDispatcher,
+                accounting = TrafficAccounting(), nioReactor = reactor, useNioRelay = true)
+            socks = listener
+            listener.start(scope, 0, InetAddress.getByName("127.0.0.1"))
+            await("SOCKS listener") { listener.boundPort.value != null }
+            return requireNotNull(listener.boundPort.value)
+        }
         init {
             provider.start(); provider.setEgressChoice(EgressNetworkChoice.VPN)
             server.start(scope, 0)
             await("proxy listener") { server.boundPort.value != null }
         }
         fun client(): Socket = Socket("127.0.0.1", server.boundPort.value!!).apply { soTimeout = 5000; tcpNoDelay = true }
-        fun connect(): Socket {
+        fun connect(host: String = "203.0.113.7"): Socket {
             val socket = client()
             try {
-                socket.getOutputStream().write("CONNECT 203.0.113.7:443 HTTP/1.1\r\nHost: test\r\n\r\n".toByteArray())
+                socket.getOutputStream().write("CONNECT $host:443 HTTP/1.1\r\nHost: test\r\n\r\n".toByteArray())
                 val input = socket.getInputStream()
                 assertTrue("CONNECT expected 200", line(input).contains(" 200 "))
                 while (line(input).isNotEmpty()) { }
@@ -100,7 +120,7 @@ class VpnLifecycleInstrumentedTest {
             await("new listener") { server.boundPort.value != null }
         }
         override fun close() {
-            server.stop(); reactor.stop(); scope.cancel(); provider.stop()
+            server.stop(); socks?.stop(); reactor.stop(); scope.cancel(); provider.stop()
             runBlocking { withTimeout(5000) { scope.coroutineContext[Job]!!.join() } }
         }
     }
@@ -115,15 +135,18 @@ class VpnLifecycleInstrumentedTest {
             check(out.length < 16384)
         }
     }
-    private fun startVpn() {
-        context.startForegroundService(Intent(context, ControlledVpnService::class.java))
+    private fun startVpn(replyDelayMs: Int = 0, dropFirstSyn: Boolean = false, framePort: Int = 0) {
+        context.startForegroundService(Intent(context, ControlledVpnService::class.java)
+            .putExtra(ControlledVpnService.EXTRA_REPLY_DELAY_MS, replyDelayMs)
+            .putExtra(ControlledVpnService.EXTRA_DROP_FIRST_SYN, dropFirstSyn)
+            .putExtra(ControlledVpnService.EXTRA_FRAME_LINK, framePort))
         await("VPN established") { ControlledVpnService.active }
     }
     private fun stopVpn() {
         context.startService(Intent(context, ControlledVpnService::class.java).setAction(ControlledVpnService.ACTION_STOP))
         await("VPN stopped") { !ControlledVpnService.active }
     }
-    private fun <T> withVpn(block: (Gateway) -> T): T {
+    private fun <T> withVpn(replyDelayMs: Int = 0, dropFirstSyn: Boolean = false, framePort: Int = 0, block: (Gateway) -> T): T {
         check(Build.HARDWARE == "ranchu") { "This test must only run on an owned emulator" }
         shell("input keyevent 224")
         shell("svc wifi enable")
@@ -132,7 +155,7 @@ class VpnLifecycleInstrumentedTest {
         ActivityScenario.launch(MainActivity::class.java).use {
             var failure: Throwable? = null
             try {
-                startVpn()
+                startVpn(replyDelayMs, dropFirstSyn, framePort)
                 Gateway().use { gateway ->
                     await("VPN callback") { gateway.provider.status().vpn }
                     return block(gateway)
@@ -151,6 +174,148 @@ class VpnLifecycleInstrumentedTest {
                 }
             }
         }
+    }
+
+    @Test fun packetLevelIngressAndEgressTls() {
+        val args = InstrumentationRegistry.getArguments()
+        val framePort = args.getString("framePort")?.toIntOrNull()
+        org.junit.Assume.assumeTrue(framePort != null && framePort in 1..65535 && Build.HARDWARE == "ranchu")
+        val cert = File(context.filesDir, "controlled-origin.der").inputStream().use {
+            CertificateFactory.getInstance("X.509").generateCertificate(it)
+        }
+        val ks = KeyStore.getInstance(KeyStore.getDefaultType()).apply { load(null); setCertificateEntry("fixture", cert) }
+        val trust = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply { init(ks) }
+        val rows = org.json.JSONArray()
+        withVpn(framePort = requireNotNull(framePort)) { gateway ->
+            val net = requireNotNull(gateway.provider.egressNetwork())
+            val socksPort = gateway.startSocks()
+            File(context.filesDir, "packet-listeners.json").writeText(org.json.JSONObject()
+                .put("http", gateway.httpPort).put("socks", socksPort).toString())
+            val control = File(context.filesDir, "packet-link-ready")
+            await("host data links", 25000) { control.exists() }
+            for (scenario in listOf("local20", "local180", "wan180", "wan-syn-loss", "local-syn-loss", "local-data-loss")) {
+                for (round in 0 until 4) {
+                    val modes = if (round % 2 == 0) listOf("native", "http", "socks") else listOf("socks", "http", "native")
+                    for (mode in modes) {
+                        val modeIndex = listOf("native", "http", "socks").indexOf(mode)
+                        val scenarioIndex = listOf("local20", "local180", "wan180", "wan-syn-loss", "local-syn-loss", "local-data-loss").indexOf(scenario)
+                        val port = 20000 + scenarioIndex * 1000 + round * 10 + modeIndex
+                        val row = org.json.JSONObject().put("scenario", scenario).put("mode", mode).put("round", round)
+                            .put("port", port).put("networkHandle", net.networkHandle)
+                        val tlsContext = SSLContext.getInstance("TLS").apply { init(null, trust.trustManagers, null) }
+                        val start = System.nanoTime()
+                        fun ms() = (System.nanoTime() - start) / 1_000_000.0
+                        try {
+                            net.socketFactory.createSocket().use { raw ->
+                                raw.soTimeout = 6000
+                                raw.tcpNoDelay = true
+                                raw.connect(InetSocketAddress(if (mode == "native") "203.0.113.7" else "192.0.2.10", port),
+                                    if (mode == "native") ProxyTuning.CONNECT_TIMEOUT_MS else 6000)
+                                row.put("firstTcpMs", ms())
+                                when (mode) {
+                                    "http" -> {
+                                        val header = "CONNECT 203.0.113.7:$port HTTP/1.1\r\nHost: 203.0.113.7:$port\r\n\r\n"
+                                        raw.getOutputStream().write(header.toByteArray())
+                                        check(line(raw.getInputStream()).contains(" 200 "))
+                                        while (line(raw.getInputStream()).isNotEmpty()) { }
+                                    }
+                                    "socks" -> {
+                                        val input = DataInputStream(raw.getInputStream())
+                                        raw.getOutputStream().write(byteArrayOf(5, 1, 0))
+                                        check(input.readUnsignedShort() == 0x0500)
+                                        raw.getOutputStream().write(byteArrayOf(5, 1, 0, 1, 203.toByte(), 0, 113, 7, (port ushr 8).toByte(), port.toByte()))
+                                        val reply = ByteArray(10); input.readFully(reply)
+                                        check(reply[1].toInt() == 0)
+                                    }
+                                }
+                                row.put("tunnelReadyMs", ms())
+                                (tlsContext.socketFactory.createSocket(raw, "fixture.test", port, true) as SSLSocket).use { tls ->
+                                    tls.enabledProtocols = arrayOf("TLSv1.3")
+                                    tls.sslParameters = tls.sslParameters.apply { endpointIdentificationAlgorithm = "HTTPS" }
+                                    tls.startHandshake()
+                                    row.put("tlsMs", ms()).put("tls", tls.session.protocol)
+                                    val input = DataInputStream(tls.inputStream)
+                                    val warm = org.json.JSONArray()
+                                    repeat(3) { step ->
+                                        val nonce = "$port-$step"
+                                        val t = System.nanoTime()
+                                        tls.outputStream.write("GET /part/$nonce HTTP/1.1\r\nHost: fixture.test\r\nConnection: keep-alive\r\n\r\n".toByteArray())
+                                        check(line(input).startsWith("HTTP/1.1 200 "))
+                                        var length = -1
+                                        while (true) {
+                                            val header = line(input); if (header.isEmpty()) break
+                                            if (header.startsWith("Content-Length:", true)) length = header.substringAfter(':').trim().toInt()
+                                        }
+                                        check(length == 64)
+                                        val body = ByteArray(length); input.readFully(body)
+                                        val hash = MessageDigest.getInstance("SHA-256").digest(nonce.toByteArray())
+                                        check(body.contentEquals(hash + hash))
+                                        if (step == 0) row.put("coldReadyMs", ms()) else warm.put((System.nanoTime() - t) / 1_000_000.0)
+                                    }
+                                    row.put("warmMs", warm)
+                                }
+                            }
+                        } catch (e: Exception) { row.put("error", "${e.javaClass.simpleName}: ${e.message}").put("elapsedMs", ms()) }
+                        rows.put(row)
+                        File(context.filesDir, "packet-web-results.json").writeText(rows.toString())
+                    }
+                }
+            }
+            assertNull(ControlledVpnService.lastFailure)
+            assertEquals(72, rows.length())
+            assertEquals("failed TLS or byte comparisons", 0, (0 until rows.length()).count { rows.getJSONObject(it).has("error") })
+        }
+    }
+
+    /** A real kernel SYN (and, under loss, its retransmission) crosses the same selected
+     * Network in both arms. A loopback proxy entrance isolates the Android app's own cost. */
+    @Test fun packetLevelColdAndWarmTcpOnHealthyAndLossyEgress() {
+        org.junit.Assume.assumeTrue(InstrumentationRegistry.getArguments().getString("ownedPacketTiming") == "true")
+        val rows = org.json.JSONArray()
+        for ((rttMs, loss) in listOf(20 to false, 180 to false, 180 to true)) {
+            withVpn(rttMs, loss) { gateway ->
+                val net = requireNotNull(gateway.provider.egressNetwork())
+                // A distinct destination per pair keeps route history balanced across arms.
+                for (pair in 0 until 4) {
+                    val host = "203.0.113.${30 + pair}"
+                    val modes = if (pair % 2 == 0) listOf("native", "http") else listOf("http", "native")
+                    for (mode in modes) {
+                        val oldSyn = ControlledVpnService.synPackets.get()
+                        val oldDrop = ControlledVpnService.droppedSynPackets.get()
+                        val start = System.nanoTime()
+                        val socket = if (mode == "http") gateway.connect(host) else net.socketFactory.createSocket().apply {
+                            tcpNoDelay = true
+                            try { connect(InetSocketAddress(host, 443), ProxyTuning.CONNECT_TIMEOUT_MS) }
+                            catch (e: Throwable) { close(); throw e }
+                        }
+                        socket.use {
+                            it.soTimeout = 5000
+                            val ready = System.nanoTime()
+                            gateway.echo(it, pair)
+                            val cold = System.nanoTime()
+                            val warm = org.json.JSONArray()
+                            repeat(3) { index ->
+                                val before = System.nanoTime()
+                                gateway.echo(it, 80 + index)
+                                warm.put((System.nanoTime() - before) / 1_000_000.0)
+                            }
+                            val syns = ControlledVpnService.synPackets.get() - oldSyn
+                            val drops = ControlledVpnService.droppedSynPackets.get() - oldDrop
+                            assertEquals(if (loss) 1L else 0L, drops)
+                            assertTrue("a kernel retransmission must follow a dropped SYN", syns >= if (loss) 2L else 1L)
+                            assertNull(ControlledVpnService.lastFailure)
+                            rows.put(org.json.JSONObject().put("rttMs", rttMs).put("dropFirstSyn", loss)
+                                .put("mode", mode).put("pair", pair).put("networkHandle", net.networkHandle)
+                                .put("handshakeMs", (ready - start) / 1_000_000.0).put("coldEchoMs", (cold - start) / 1_000_000.0)
+                                .put("warmEchoMs", warm).put("synReceived", syns).put("synDropped", drops))
+                        }
+                    }
+                }
+            }
+        }
+        val file = File(context.filesDir, "packet-egress-timing.json")
+        file.writeText(rows.toString(2))
+        assertEquals(24, rows.length())
     }
 
     /** 使用实际前台服务/Repository/准入/规则/转发，恢复隔离模拟器原设置。 */

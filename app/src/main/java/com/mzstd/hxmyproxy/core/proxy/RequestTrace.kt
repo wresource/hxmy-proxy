@@ -2,6 +2,7 @@ package com.mzstd.hxmyproxy.core.proxy
 
 import com.mzstd.hxmyproxy.core.log.Ev
 import com.mzstd.hxmyproxy.core.log.LogCat
+import com.mzstd.hxmyproxy.core.rules.RuleAction
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -33,6 +34,7 @@ class RequestTrace private constructor(val id: Int, val proto: String, val clien
     private val activity = RequestActivity.store.open(id, proto)
     private val terminal = AtomicBoolean(false)
     private val failureRecorded = AtomicBoolean(false)
+    @Volatile private var ruleRetired = false
     @Volatile private var connectedNetwork: Long? = null
     @Volatile private var connectedAddress: String? = null
 
@@ -72,12 +74,17 @@ class RequestTrace private constructor(val id: Int, val proto: String, val clien
      * @param firstIp 首个地址——用来直接对上「这次和上次是不是同一个节点」
      */
     fun dns(host: String, src: DnsSource, netId: Long?, count: Int, detail: String?, firstIp: String?) {
-        RequestActivity.store.dns(activity, src.code)
+        RequestActivity.store.dns(activity, src.code, elapsedMs())
         Ev.i(
             LogCat.DNS, "req.dns",
             "id" to id, "host" to host, "src" to src.code, "netId" to netId,
             "n" to count, "d" to detail, "ip" to firstIp, "ms" to elapsedMs(), "rt" to realtimeMs(),
         )
+    }
+
+    internal fun ruleChanged(host: String, next: RuleAction) {
+        ruleRetired = true
+        Ev.i(LogCat.RULE, "req.ruleChanged", "id" to id, "host" to host, "next" to next, "ms" to elapsedMs())
     }
 
     internal fun dnsRecovery(host: String, entry: Long?, source: DnsSource, outcome: String, elapsed: Long, reason: String? = null) {
@@ -86,16 +93,17 @@ class RequestTrace private constructor(val id: Int, val proto: String, val clien
             "ms" to elapsedMs(), "rt" to realtimeMs())
     }
 
-    internal fun dialCandidates(host: String, attempt: Int, entry: Long?, network: Long?, addresses: List<String>) {
+    internal fun dialCandidates(host: String, attempt: Int, entry: Long?, network: Long?, addresses: List<String>, preferredPrevious: Boolean = false) {
         Ev.i(LogCat.EGRESS, "req.dial", "id" to id, "host" to host, "attempt" to attempt,
-            "entry" to entry, "netId" to network, "resolved" to addresses.joinToString(","), "ms" to elapsedMs())
+            "entry" to entry, "netId" to network, "resolved" to addresses.joinToString(","),
+            "order" to (if (preferredPrevious) "previous-success" else null), "ms" to elapsedMs())
     }
 
     /** 建连成功：**记下真正连上的那个地址**，此前完全不可见。 */
-    fun connected(host: String, ip: String?, port: Int, netId: Long?) {
+    fun connected(host: String, ip: String?, port: Int, netId: Long?, tcp: Boolean = false) {
         connectedNetwork = netId
         connectedAddress = ip
-        RequestActivity.store.connected(activity, ip)
+        RequestActivity.store.connected(activity, ip, if (tcp) elapsedMs() else null)
         Ev.i(
             LogCat.EGRESS, "req.connected",
             "id" to id, "host" to host, "ip" to ip, "port" to port, "netId" to netId,
@@ -147,6 +155,7 @@ class RequestTrace private constructor(val id: Int, val proto: String, val clien
 
     /** 终局（失败或关闭）。[why] 是阶段名，便于回答「卡在哪一步」。 */
     fun failed(host: String, why: String, err: Any?) {
+        if (ruleRetired) return
         terminal.set(true)
         if (!failureRecorded.compareAndSet(false, true)) return
         RequestActivity.store.failed(activity, why, err?.toString(), (err as? ProxyError)?.code)
@@ -187,10 +196,11 @@ class RequestTrace private constructor(val id: Int, val proto: String, val clien
      */
     fun tunnelClosed(host: String?, reason: String, up: Long, down: Long) {
         terminal.set(true)
-        RequestActivity.store.closed(activity, reason, up, down)
+        val why = if (ruleRetired) RULE_CHANGED else reason
+        RequestActivity.store.closed(activity, why, up, down)
         Ev.i(
             LogCat.RELAY, "req.closed",
-            "id" to id, "host" to host, "why" to reason, "up" to up, "down" to down,
+            "id" to id, "host" to host, "why" to why, "up" to up, "down" to down,
             "ms" to elapsedMs(), "rt" to realtimeMs(),
         )
     }
@@ -220,6 +230,10 @@ class RequestTrace private constructor(val id: Int, val proto: String, val clien
     internal fun tunnelClosed(host: String?, evidence: RelayCloseEvidence, up: Long, down: Long, idle: RelayIdleSnapshot? = null) {
         terminal.set(true)
         val cause = evidence.cause()
+        if (ruleRetired && !cause.internalError) {
+            tunnelClosed(host, RULE_CHANGED, up, down)
+            return
+        }
         val stage = listOfNotNull(cause.reason, cause.operation, cause.side).joinToString(":")
         if (cause.failed && failureRecorded.compareAndSet(false, true)) RequestActivity.store.failed(activity, stage, cause.errorType, "other")
         RequestActivity.store.closed(activity, cause.reason, up, down)
@@ -237,6 +251,7 @@ class RequestTrace private constructor(val id: Int, val proto: String, val clien
     }
 
     companion object {
+        internal const val RULE_CHANGED = "rule-changed"
         private val seq = AtomicInteger(0)
 
         /**

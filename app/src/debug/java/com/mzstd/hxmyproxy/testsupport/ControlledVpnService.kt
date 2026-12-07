@@ -7,11 +7,13 @@ import android.content.Intent
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
 import android.system.StructPollfd
 import java.nio.ByteBuffer
+import java.util.ArrayDeque
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.thread
 
@@ -39,20 +41,38 @@ class ControlledVpnService : VpnService() {
             .setContentTitle("Local VPN verification").setOngoing(true).build())
         try {
             check(prepare(this) == null) { "Test VPN not prepared" }
-            val fd = checkNotNull(Builder().setSession("hxmy emulator verification")
+            val builder = Builder().setSession("hxmy emulator verification")
                 .addAddress("10.200.0.2", 32).addRoute("203.0.113.0", 24)
-                .addAllowedApplication(packageName).allowBypass().setMtu(1500).setBlocking(false).establish())
+                .addAllowedApplication(packageName).allowBypass().setMtu(1500).setBlocking(false)
+            val framePort = intent?.getIntExtra(EXTRA_FRAME_LINK, 0) ?: 0
+            if (framePort != 0) builder.addRoute("192.0.2.0", 24)
+            val fd = checkNotNull(builder.establish())
             tun = fd; running = true; lastFailure = null
-            packets.set(0); echoedBytes.set(0)
+            packets.set(0); echoedBytes.set(0); synPackets.set(0); droppedSynPackets.set(0)
+            val replyDelayMs = intent?.getIntExtra(EXTRA_REPLY_DELAY_MS, 0)?.coerceIn(0, 500) ?: 0
+            val dropFirstSyn = intent?.getBooleanExtra(EXTRA_DROP_FIRST_SYN, false) == true
             worker = thread(isDaemon = true, name = "controlled-vpn") {
                 val peer = TcpEchoPeer()
                 val blackhole = intent?.getIntExtra(EXTRA_BLACKHOLE_LAST_OCTET, -1) ?: -1
                 val buffer = ByteArray(65535)
                 val poll = StructPollfd().apply { this.fd = fd.fileDescriptor; events = OsConstants.POLLIN.toShort() }
+                val seen = HashSet<Long>()
+                val pending = ArrayDeque<Pair<Long, ByteArray>>()
+                fun write(packet: ByteArray) {
+                    check(Os.write(fd.fileDescriptor, packet, 0, packet.size) == packet.size)
+                }
                 try {
                     active = true
+                    if (framePort != 0) {
+                        require(framePort in 1..65535)
+                        forwardTestFrames(fd, framePort)
+                        return@thread
+                    }
                     while (running) {
-                        if (Os.poll(arrayOf(poll), 250) <= 0) continue
+                        val now = SystemClock.elapsedRealtime()
+                        while (pending.isNotEmpty() && pending.first.first <= now) write(pending.removeFirst().second)
+                        val waitMs = pending.peekFirst()?.let { (it.first - now).coerceIn(1, 250).toInt() } ?: 250
+                        if (Os.poll(arrayOf(poll), waitMs) <= 0) continue
                         val count = try { Os.read(fd.fileDescriptor, buffer, 0, buffer.size) }
                         catch (error: ErrnoException) { if (error.errno == OsConstants.EAGAIN) continue else throw error }
                         if (count <= 0) continue
@@ -60,8 +80,28 @@ class ControlledVpnService : VpnService() {
                         // Explicit local fault injection only; default echo fixture is unchanged.
                         if (count >= 20 && buffer[16] == 203.toByte() && buffer[17] == 0.toByte() &&
                             buffer[18] == 113.toByte() && (buffer[19].toInt() and 255) == blackhole) continue
+                        if (replyDelayMs != 0 || dropFirstSyn) {
+                            val ip = (buffer[0].toInt() and 15) * 4
+                            if (ip >= 20 && count >= ip + 20 && buffer[9] == 6.toByte() &&
+                                buffer[ip + 13].toInt() and 0x12 == 0x02) {
+                                synPackets.incrementAndGet()
+                                // Fixed source/destination IPs in this fixture; source port and
+                                // initial sequence distinguish a new handshake from its retransmit.
+                                val bytes = ByteBuffer.wrap(buffer)
+                                val flow = ((bytes.getShort(ip).toLong() and 65535) shl 32) or
+                                    (bytes.getInt(ip + 4).toLong() and 0xffffffffL)
+                                if (dropFirstSyn && seen.add(flow)) {
+                                    check(seen.size <= 1024)
+                                    droppedSynPackets.incrementAndGet()
+                                    continue
+                                }
+                            }
+                        }
                         peer.reply(buffer.copyOf(count))?.let { response ->
-                            check(Os.write(fd.fileDescriptor, response, 0, response.size) == response.size)
+                            if (replyDelayMs == 0) write(response) else {
+                                check(pending.size < 256) { "fixture response queue exhausted" }
+                                pending.addLast((SystemClock.elapsedRealtime() + replyDelayMs) to response)
+                            }
                         }
                     }
                 } catch (error: Throwable) {
@@ -70,6 +110,45 @@ class ControlledVpnService : VpnService() {
             }
         } catch (error: Throwable) { lastFailure = error.toString(); stopSelf() }
         return START_NOT_STICKY
+    }
+
+    /** Optional fake-link endpoint for the owned emulator. The only destinations routed
+     * here are the two documentation subnets above. Relay complete IP packets over adb. */
+    private fun forwardTestFrames(fd: ParcelFileDescriptor, port: Int) {
+        java.net.Socket().use { wire ->
+            wire.tcpNoDelay = true
+            wire.connect(java.net.InetSocketAddress("127.0.0.1", port), 1500)
+            val input = java.io.DataInputStream(wire.getInputStream())
+            val output = java.io.DataOutputStream(wire.getOutputStream())
+            val poll = StructPollfd().apply { this.fd = fd.fileDescriptor; events = OsConstants.POLLIN.toShort() }
+            val packet = ByteArray(1500)
+            val inbound = thread(isDaemon = true, name = "controlled-link-in") {
+                try {
+                    while (running) {
+                        val n = input.readUnsignedShort()
+                        check(n in 20..1500)
+                        val bytes = ByteArray(n)
+                        input.readFully(bytes)
+                        check(bytes[0].toInt() ushr 4 == 4 && bytes[9].toInt() == 6)
+                        check(bytes[16] == 10.toByte() && bytes[17] == 200.toByte() && bytes[18] == 0.toByte() && bytes[19] == 2.toByte())
+                        check(Os.write(fd.fileDescriptor, bytes, 0, n) == n)
+                    }
+                } catch (error: Exception) { if (running && !wire.isClosed) lastFailure = error.toString() }
+            }
+            try {
+                while (running && inbound.isAlive) {
+                    if (Os.poll(arrayOf(poll), 100) <= 0) continue
+                    val n = try { Os.read(fd.fileDescriptor, packet, 0, packet.size) }
+                    catch (e: ErrnoException) { if (e.errno == OsConstants.EAGAIN) continue else throw e }
+                    if (n < 20 || packet[9].toInt() != 6) continue
+                    // Forward only the synthetic origin, and the fixture's proxy address.
+                    val d = (packet[16].toInt() and 255)
+                    if (!(d == 203 && packet[17].toInt() == 0 && packet[18] == 113.toByte() && packet[19].toInt() == 7 ||
+                          d == 192 && packet[17].toInt() == 0 && packet[18].toInt() == 2 && packet[19].toInt() == 10)) continue
+                    output.writeShort(n); output.write(packet, 0, n); output.flush()
+                }
+            } finally { wire.close(); inbound.join(1000) }
+        }
     }
     private fun shutdown() {
         running = false
@@ -85,6 +164,11 @@ class ControlledVpnService : VpnService() {
     companion object {
         const val ACTION_STOP = "com.mzstd.hxmyproxy.test.STOP_VPN"
         const val EXTRA_BLACKHOLE_LAST_OCTET = "blackholeLastOctet"
+        const val EXTRA_REPLY_DELAY_MS = "replyDelayMs"
+        const val EXTRA_DROP_FIRST_SYN = "dropFirstSyn"
+        const val EXTRA_FRAME_LINK = "localPacketFixturePort"
+        val synPackets = AtomicLong()
+        val droppedSynPackets = AtomicLong()
         @Volatile var active = false
         @Volatile var lastFailure: String? = null
         val packets = AtomicLong()

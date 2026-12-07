@@ -45,6 +45,7 @@ data class ProxySettings(
     val blockPrivateLanEgress: Boolean = true,
     val preset: PerformancePreset = PerformancePreset.BALANCED,
     val limits: ConnectionLimits = PerformancePreset.BALANCED.toLimits(),
+    val keepPushConnections: Boolean = true,
     val language: AppLanguage = AppLanguage.SYSTEM,
     /** 外观：跟随系统/浅色/深色。 */
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
@@ -80,4 +81,10 @@ data class ProxySettings(
      * 供「监控 → 错误日志」查看与导出排障；关闭后不再写盘，已有日志保留。
      */
     val logEnabled: Boolean = true,
-)
+    val maxConcurrentDnsQueries: Int = DEFAULT_DNS_CONCURRENCY,
+) {
+    companion object {
+        const val DEFAULT_DNS_CONCURRENCY = 12
+        val DNS_CONCURRENCY_RANGE = 1..64
+    }
+}

@@ -248,7 +248,7 @@ internal fun DomainTrafficRow(row: DomainActivity, maxBytes: Long, action: RuleA
                 Text(row.bytes?.let(::formatBytes) ?: "—", style = MaterialTheme.typography.titleSmall)
             }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(row.protocol.name, style = MaterialTheme.typography.labelMedium)
+                Text(stringResource(R.string.activity_proxy_entry, row.protocol.name), style = MaterialTheme.typography.labelMedium)
                 Text(if (row.traffic == null) stringResource(R.string.ui_active_unknown) else stringResource(R.string.ui_active_connections, row.active.toInt()), Modifier.weight(1f), style = MaterialTheme.typography.bodySmall,
                     color = if (row.active > 0) StatusColors.good() else MaterialTheme.colorScheme.onSurfaceVariant)
                 // Preserve the live rule badge (a6d57fc); filtering uses recorded visits separately.

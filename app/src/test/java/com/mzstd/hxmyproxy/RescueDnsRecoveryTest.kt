@@ -216,14 +216,57 @@ class RescueDnsRecoveryTest {
             val cache = field.get(f.connector) as Map<*, *>
             val entry = cache.values.single()!!
             val timestamp = entry.javaClass.getDeclaredField("atMs").apply { isAccessible = true }
-            val original = System.currentTimeMillis() - 10_000
+            val original = System.nanoTime() / 1_000_000L - 10_000
             timestamp.setLong(entry, original)
             f.connector.connect("ttl.example", 443).use { assertEquals(bad, it.inetAddress) }
             assertEquals(original, timestamp.getLong(entry))
             assertEquals(1, f.primaryCalls.get())
-            timestamp.setLong(entry, System.currentTimeMillis() - 30_001)
+            timestamp.setLong(entry, System.nanoTime() / 1_000_000L - 30_001)
             f.connector.connect("ttl.example", 443).use { assertEquals(good, it.inetAddress) }
             assertEquals(2, f.primaryCalls.get())
         } finally { f.connector.cancelPendingDns() }
+    }
+
+    @Test(timeout = 10000) fun earlierSuccessOnThisPortDoesNotSuppressRecoveryWhenItsWholeGroupNowFails() = runBlocking {
+        val f = Fixture().apply { badPortSucceeds = 443 }
+        try {
+            f.connector.connect("new-conditions.example", 443).use { assertEquals(bad, it.inetAddress) }
+            f.badPortSucceeds = null
+            f.connector.connect("new-conditions.example", 443).use { assertEquals(good, it.inetAddress) }
+            f.connector.connect("new-conditions.example", 443).use { assertEquals(good, it.inetAddress) }
+            assertEquals(2, f.primaryCalls.get())
+        } finally { f.connector.cancelPendingDns() }
+    }
+
+    @Test(timeout = 10000) fun oneFailingPortCannotReplaceAnAnswerThatHadWorkedOnTwoPorts() = runBlocking {
+        val f = Fixture().apply { badPortSucceeds = 80 }
+        try {
+            f.connector.connect("two-services.example", 80).close()
+            f.badPortSucceeds = 443
+            f.connector.connect("two-services.example", 443).close()
+            f.badPortSucceeds = 80
+            assertTrue(runCatching { f.connector.connect("two-services.example", 443) }.isFailure)
+            f.connector.connect("two-services.example", 80).use { assertEquals(bad, it.inetAddress) }
+            assertEquals(1, f.primaryCalls.get())
+        } finally { f.connector.cancelPendingDns() }
+    }
+
+    @Test(timeout = 10000) fun newSuccessOnTheSamePortWhileRefreshingWinsOverFailureEvidence() = runBlocking {
+        val f = Fixture().apply { badPortSucceeds = 443 }
+        val began = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        try {
+            f.connector.connect("live-port.example", 443).close()
+            f.badPortSucceeds = null
+            f.onPrimaryRefresh = { began.complete(Unit); release.await() }
+            val failing = async { runCatching { f.connector.connect("live-port.example", 443) } }
+            withTimeout(2000) { began.await() }
+            f.badPortSucceeds = 443
+            f.connector.connect("live-port.example", 443).use { assertEquals(bad, it.inetAddress) }
+            release.complete(Unit)
+            assertTrue(failing.await().isFailure)
+            f.connector.connect("live-port.example", 443).use { assertEquals(bad, it.inetAddress) }
+            assertEquals(2, f.primaryCalls.get())
+        } finally { release.complete(Unit); f.connector.cancelPendingDns() }
     }
 }

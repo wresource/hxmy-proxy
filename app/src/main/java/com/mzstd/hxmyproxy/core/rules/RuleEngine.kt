@@ -76,8 +76,43 @@ class RuleEngine {
     /** 每次 [update] +1，供 UI 观察「规则已变、需重判」的刷新信号（decide 仍无锁读 snapshot）。 */
     val version: StateFlow<Int> = _version.asStateFlow()
 
+    internal class TcpRoute(
+        val host: String, val client: InetAddress?, val decision: RuleDecision,
+        val onChange: (RuleAction) -> Unit,
+    )
+    private val tcpRoutes = mutableSetOf<TcpRoute>()
+
+    /** Register and decide against one publication. A slow DNS/dial is covered too. */
     @Synchronized
-    fun update(newSnapshot: Snapshot) { snapshot = newSnapshot; _version.value += 1 }
+    internal fun openTcpRoute(host: String, client: InetAddress?, onChange: (RuleAction) -> Unit): TcpRoute {
+        val route = TcpRoute(host, client, decideDetailed(host, client), onChange)
+        if (route.decision.action != RuleAction.REJECT) tcpRoutes.add(route)
+        return route
+    }
+
+    @Synchronized
+    internal fun endTcpRoute(route: TcpRoute) { tcpRoutes.remove(route) }
+
+    fun update(newSnapshot: Snapshot) {
+        val retired = synchronized(this) {
+            snapshot = newSnapshot
+            _version.value += 1
+            val decisions = mutableMapOf<Pair<String, InetAddress?>, RuleAction>()
+            val changes = mutableListOf<Pair<TcpRoute, RuleAction>>()
+            val routes = tcpRoutes.iterator()
+            while (routes.hasNext()) {
+                val route = routes.next()
+                val next = decisions.getOrPut(route.host to route.client) { decideDetailed(route.host, route.client).action }
+                if (next != route.decision.action) {
+                    routes.remove()
+                    changes.add(route to next)
+                }
+            }
+            changes
+        }
+        // Socket closure and coroutine cancellation must never run under the engine lock.
+        retired.forEach { (route, next) -> route.onChange(next) }
+    }
 
     /**
      * 判定 [host]（域名或 IP/CIDR 字面量）。未命中任何表 → 兜底 [RuleAction.PROXY]（决策②：其余走代理）。

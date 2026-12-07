@@ -660,4 +660,11 @@
     <string name="client_route_hint">All direct sends this source IP’s requests through the phone’s Direct egress and temporarily overrides domain routing and blocking rules. Turning it off restores those rules. Switching reconnects this client. Set each address separately if the device uses another IP.</string>
     <string name="rule_suffix_hint">Matches this suffix at every depth, for example .cn or .com.cn. More specific rules and existing rule-source priorities still apply.</string>
     <string name="rule_suffix_confirm">Apply to every domain ending in %1$s, including all subdomain levels?</string>
+    <string name="keep_push_connections">Keep Google push connections</string>
+    <string name="keep_push_connections_summary">Allow established push connections to stay quiet for up to 30 minutes. Applies to new connections.</string>
+    <string name="activity_proxy_entry">Via %1$s</string>
+    <string name="activity_tcp_setup">Target connection (including DNS)</string>
+    <string name="activity_dns_ready">DNS answer ready</string>
+    <string name="activity_milliseconds">%1$d ms</string>
+    <string name="socks_disabled_use_http">For web access, set the client’s HTTP proxy to port %1$d.</string>
 </resources>

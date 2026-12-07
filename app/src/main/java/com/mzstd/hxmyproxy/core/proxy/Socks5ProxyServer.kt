@@ -50,6 +50,7 @@ class Socks5ProxyServer(
     dnsMessages:DnsMessageQuery? = null,
     echoMessages:EchoMessageQuery? = null,
     proxyLocalTargets: (() -> Boolean)? = null,
+    private val keepPushConnections: () -> Boolean = { true },
 ) : TcpProxyServerBase(ProxyProtocol.SOCKS5, acceptDispatcher, accessController, registry, accounting) {
     private val udpAccess = accessController
     private val udpRegistry = registry
@@ -125,22 +126,20 @@ class Socks5ProxyServer(
         if (cmd != 0x01) { reply(output, 0x07); return }
 
         Log.i("hxmyproxy", "SOCKS5 -> ${host ?: addr?.hostAddress}:$port")
-        val ruleHost = host ?: addr?.hostAddress
+        val ruleHost = host ?: requireNotNull(addr?.hostAddress)
         val trace = RequestTrace.open("SOCKS5", channel.socket().port)
-        return requestBoundary(trace, ruleHost ?: "?", output, onFailure = { writable, error ->
+        return tcpRequestBoundary(ruleEngine, client, trace, ruleHost, output, onFailure = { writable, error ->
             if (writable != null) reply(writable, (error as? ProxyException)?.error?.socksReply ?: 1)
-        }) { output ->
-            val action = if (ruleHost != null) {
-                ruleEngine?.decideDetailed(ruleHost, client.inetAddress)?.also {
-                    logDecision("SOCKS5", ruleHost, it)
-                    // PROXY 也记 —— 见 HttpProxyServer 同处注释
-                    trace.rule(ruleHost, it.action, it.src)
-                }?.action
-            } else null
+        }) { output, decision, route ->
+            decision?.let {
+                logDecision("SOCKS5", ruleHost, it)
+                trace.rule(ruleHost, it.action, it.src)
+            }
+            val action = decision?.action
             Log.i("hxmyproxy", "RULE SOCKS5 $ruleHost -> ${action ?: RuleAction.PROXY}")
-            tracker?.bindHost(host ?: addr?.hostAddress ?: "?", direct = action == RuleAction.DIRECT)
+            tracker?.bindHost(ruleHost, direct = action == RuleAction.DIRECT)
             if (action == RuleAction.REJECT) {
-                tracker?.recordBlocked(ruleHost ?: "?")
+                tracker?.recordBlocked(ruleHost)
                 reply(output, 0x02); return
             }
             val bypass = action == RuleAction.DIRECT
@@ -165,7 +164,7 @@ class Socks5ProxyServer(
                         else connector.connectChannel(host!!, port, bypassVpn = bypass, onEgress = onEgress, trace = trace)
                     } ?: run { timedOut = true; throw ProxyException(ProxyError.RemoteTimeout) }
                 } catch (e: ProxyException) {
-                    trace.failed(ruleHost ?: "?", e.stage ?: if (timedOut) "connect-phase-timeout" else "connect", e.error)
+                    trace.failed(ruleHost, e.stage ?: if (timedOut) "connect-phase-timeout" else "connect", e.error)
                     reply(output, e.error.socksReply); return
                 } catch (e: IOException) {
                     // NIO 绑定失败已在 connector 节流记录，此处保留同一出口的 socketFactory 回退。
@@ -173,13 +172,15 @@ class Socks5ProxyServer(
                 }
                 if (upstreamCh != null) {
                     upstreamCh.use {
+                        route?.attach(upstreamCh)
                         reply(output, 0x00)
                         channel.configureBlocking(false)            // 切非阻塞交给 reactor（握手已完成）
                         upstreamCh.configureBlocking(false)
-                        nioReactor.relay(
-                            channel, upstreamCh, limits.relayBufferBytes, limits.idleTimeoutSeconds * 1000,
-                            host = host ?: addr?.hostAddress, trace = trace, onTraffic = onBytes,
-                        )
+                        val baseIdle = limits.idleTimeoutSeconds * 1000
+                        relay.withTunnelIdle(ruleHost, port, client.inetAddress, baseIdle, keepPushConnections()) { quietIdle ->
+                            nioReactor.relay(channel, upstreamCh, limits.relayBufferBytes, baseIdle, quietIdle,
+                                ruleHost, trace, onBytes)
+                        }
                     }
                     return
                 }
@@ -194,20 +195,24 @@ class Socks5ProxyServer(
                 } ?: run { timedOutBlocking = true; throw ProxyException(ProxyError.RemoteTimeout) }
             } catch (e: ProxyException) {
                 trace.failed(
-                    ruleHost ?: "?",
+                    ruleHost,
                     e.stage ?: if (timedOutBlocking) "connect-phase-timeout" else "connect",
                     e.error,
                 )
                 reply(output, e.error.socksReply); return
             } catch (e: IOException) {
-                trace.failed(ruleHost ?: "?", "connect-io", e.javaClass.simpleName)
+                trace.failed(ruleHost, "connect-io", e.javaClass.simpleName)
                 reply(output, ProxyError.RemoteUnreachable.socksReply); return
             }
             upstream.use {
+                route?.attach(upstream)
                 reply(output, 0x00)
                 client.soTimeout = 0
-                relay.relay(client, upstream, limits.relayBufferBytes, limits.idleTimeoutSeconds * 1000, relayDispatcher, onBytes,
-                    host = ruleHost, trace = trace)
+                val baseIdle = limits.idleTimeoutSeconds * 1000
+                relay.withTunnelIdle(ruleHost, port, client.inetAddress, baseIdle, keepPushConnections()) { quietIdle ->
+                    relay.relay(client, upstream, limits.relayBufferBytes, baseIdle, relayDispatcher, onBytes,
+                        host = ruleHost, trace = trace, quietIdleMillis = quietIdle)
+                }
             }
         }
     }

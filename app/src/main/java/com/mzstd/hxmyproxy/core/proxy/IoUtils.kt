@@ -1,5 +1,6 @@
 package com.mzstd.hxmyproxy.core.proxy
 
+import java.io.BufferedInputStream
 import java.io.Closeable
 import java.io.EOFException
 import java.io.InputStream
@@ -11,6 +12,17 @@ internal object HttpWireLimits {
     const val HEADER_COUNT = 256
 }
 internal class HttpMetadataLimitException : IOException("HTTP metadata limit exceeded")
+
+/** The parser owns this stream until a successful upgrade hands the socket to a relay.
+ * Transfer only bytes already read past the headers, without waiting for any more I/O. */
+internal class HttpRequestInput(input: InputStream) : BufferedInputStream(input, 4096) {
+    fun takeBufferedBytes(): ByteArray {
+        if (pos == count) return EMPTY
+        return buf.copyOfRange(pos, count).also { pos = count }
+    }
+
+    private companion object { val EMPTY = ByteArray(0) }
+}
 internal class HttpHeaderBudget {
     private var bytes = 0
     private var count = 0
@@ -34,8 +46,8 @@ internal fun readFully(input: InputStream, buf: ByteArray) {
 }
 
 /**
- * 从原始流逐字节读一行（以 \n 结束，去掉结尾 \r）。不做缓冲，
- * 因此 header 之后的 body 仍留在流里，可交给 RelayEngine。
+ * 从调用方持有的流读一行（以 \n 结束，去掉结尾 \r）。
+ * 同一流继续读取正文。切换到原始 channel 时调用方须移交已预读的数据。
  * 返回 null 表示流已结束且无内容。
  */
 internal fun readAsciiLine(input: InputStream): String? {

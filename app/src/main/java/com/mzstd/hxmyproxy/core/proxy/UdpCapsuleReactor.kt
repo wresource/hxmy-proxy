@@ -45,12 +45,13 @@ internal class UdpCapsuleReactor : Closeable {
         policyValid: () -> Boolean,
         onTraffic: (Long, Long) -> Unit,
         onFirstReply: () -> Unit = {},
+        initialClientBytes: ByteArray? = null,
     ) = suspendCancellableCoroutine<Unit> { continuation ->
         val flow = Flow(client, endpoint, lease, idleMs, host, trace, policyValid, onTraffic, onFirstReply, continuation)
         continuation.invokeOnCancellation { flow.close(lease.reason ?: "cancelled") }
         enqueue {
             if (stopped.get() || !continuation.isActive || !lease.isCurrent) flow.close(lease.reason ?: "stopped")
-            else try { flow.register() } catch (failure: Throwable) { flow.close("register-error", "register", failure) }
+            else try { flow.register(initialClientBytes) } catch (failure: Throwable) { flow.close("register-error", "register", failure) }
         }
     }
 
@@ -149,13 +150,18 @@ internal class UdpCapsuleReactor : Closeable {
         private var operation = "register"
         private var side: String? = null
 
-        fun register() = synchronized(lock) {
+        fun register(initialClientBytes: ByteArray?) = synchronized(lock) {
             if (closed || stopped.get() || !lease.isCurrent || !continuation.isActive) { close(lease.reason ?: "stopped"); return@synchronized }
             client.configureBlocking(false)
             endpoint.channel.configureBlocking(false)
             tcpKey = client.register(selector, SelectionKey.OP_READ, Attachment(this, false))
             udpKey = endpoint.channel.register(selector, SelectionKey.OP_READ, Attachment(this, true))
             flows.add(this)
+            if (initialClientBytes != null && initialClientBytes.isNotEmpty() && valid()) {
+                input.put(initialClientBytes)
+                consumeBuffered()
+                if (!closed) interests()
+            }
         }
 
         private fun valid(): Boolean {

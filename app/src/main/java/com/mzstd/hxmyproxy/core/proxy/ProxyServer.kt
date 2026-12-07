@@ -292,7 +292,11 @@ abstract class TcpProxyServerBase(
                             )
                         }
                         tracker = if (probeConn) null else accounting?.openConnection(remote, protocol)
-                        inFlight.add(client)
+                        // stop() and socket handoff must agree about ownership even if accept just woke up.
+                        synchronized(this@TcpProxyServerBase) {
+                            if (listenerGeneration !== generation) return@launch
+                            inFlight.add(client)
+                        }
                         launch(ioDispatcher) {
                             try {
                                 handle(client, tracker)

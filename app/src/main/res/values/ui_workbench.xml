@@ -26,7 +26,8 @@
     <string name="ui_data_flow_title">How your data is used</string>
     <string name="ui_data_flow_body">Settings, rules, recent changes and diagnostic logs are stored on this device. There is no account or usage analytics SDK.\n\nProxy traffic goes to the destinations requested by your clients. System DNS uses the selected network; enabled backup DNS can query Google, Cloudflare, Alibaba or Tencent over HTTPS. Subscriptions and diagnostic checks contact their corresponding services.\n\nExported settings can include rules and domain history; exported logs can include domains and client IP addresses. Proxy passwords are excluded from settings backups. Review exports before sharing them. Clear recent changes from Recent rule changes.</string>
     <string name="ui_more_actions">More actions</string>
-    <string name="ui_quick_rule_saved">Rule saved. Retry from the client with a new connection.</string>
+    <string name="ui_quick_rule_saved">Rule saved. Connections that need a different route close when the rule applies.</string>
+    <string name="ui_rule_connection_ended">A rule change closed this connection. The client can reconnect using the new rule.</string>
     <string name="ui_rule_changes">Recent rule changes</string>
     <string name="ui_manual_overrides">Manual overrides</string>
     <string name="ui_protocol_summary">HTTP %1$d · SOCKS5 %2$d · PAC %3$d</string>
@@ -66,7 +67,13 @@
     <string name="ui_explain_connected">The upstream connection was established. This does not prove the page loaded successfully.</string>
     <string name="ui_explain_pending">Use the recorded stage and client retry to verify the result. Missing records do not prove no request occurred.</string>
     <string name="ui_explain_relayed">This connection closed after transferring data. Confirm the page result on the client.</string>
-    <string name="ui_fallback_dns">Fallback DNS</string>
+    <string name="dns_settings_title">DNS</string>
+    <string name="dns_settings_summary">Query limit %1$d · DoH %2$s</string>
+    <string name="system_dns">System DNS</string>
+    <string name="dns_concurrency_label">Concurrent queries</string>
+    <string name="dns_concurrency_hint">All connected devices share this limit. A higher limit lets more domains resolve at once.</string>
+    <string name="dns_concurrency_range">%1$d–%2$d · Default %3$d</string>
+    <string name="dns_concurrency_reset">Reset to %1$d</string>
     <string name="ui_full_domain_hint">Search, sort and inspect the complete retained list</string>
     <string name="ui_invalid_domain">Enter a valid domain, URL, IP address or CIDR.</string>
     <string name="ui_link_quality">Link quality</string>
@@ -94,9 +101,9 @@
     <string name="ui_request_pending">In progress</string>
     <string name="ui_revert_conflict">The rule changed again or could not be restored. Review its current settings.</string>
     <string name="ui_revert_rule">Restore previous rule</string>
-    <string name="ui_reverted">Restored. Verify with a new connection.</string>
+    <string name="ui_reverted">Rule restored.</string>
     <string name="ui_rule_blocked">Blocked</string>
-    <string name="ui_rule_changes_hint">The last 20 quick edits are saved on this device, including after a restart. Restore affects only that host and protects later edits. Verify changes with a new connection.</string>
+    <string name="ui_rule_changes_hint">This device keeps the last 20 quick edits. Restoring an edit preserves later changes.</string>
     <string name="ui_rule_changed_later">A later edit takes priority. This restore is currently unavailable.</string>
     <string name="ui_clear_rule_history">Clear change history</string>
     <string name="ui_clear_rule_history_confirm">Delete the saved change history? Your current rules will stay as they are.</string>

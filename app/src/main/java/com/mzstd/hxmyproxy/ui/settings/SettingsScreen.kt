@@ -86,6 +86,7 @@ import com.mzstd.hxmyproxy.R
 import com.mzstd.hxmyproxy.core.model.AppLanguage
 import com.mzstd.hxmyproxy.core.model.ConnectionLimits
 import com.mzstd.hxmyproxy.core.model.PerformancePreset
+import com.mzstd.hxmyproxy.core.model.ProxySettings
 import com.mzstd.hxmyproxy.core.model.ProxyProtocol
 import com.mzstd.hxmyproxy.core.model.ThemeMode
 import com.mzstd.hxmyproxy.data.repository.CredentialStore
@@ -207,7 +208,8 @@ private fun SettingsIndex(ui: MainUiState, section: Int, open: (String) -> Unit,
             entry("proxy-egress", stringResource(egressChoiceLabel(s.egressChoice.name)), R.drawable.ic_b_arrow_right)
             entry("direct-egress", stringResource(egressChoiceLabel(s.directEgressChoice.name)), R.drawable.ic_b_arrow_right)
             entry("priority", s.egressPriority.joinToString(" → ") { resources.getString(egressChoiceLabel(it.name)) })
-            entry("dns", stringResource(if (s.backupDnsEnabled) R.string.ui_enabled else R.string.ui_disabled))
+            entry("dns", stringResource(R.string.dns_settings_summary, s.maxConcurrentDnsQueries,
+                stringResource(if (s.backupDnsEnabled) R.string.ui_enabled else R.string.ui_disabled)))
         }
         2 -> { entry("privacy"); entry("backup") }
         else -> {
@@ -228,7 +230,7 @@ internal fun settingsTitle(page: String): Int = when (page) {
     "proxy-egress" -> R.string.ui_proxy_egress
     "direct-egress" -> R.string.ui_direct_egress
     "priority" -> R.string.ui_network_priority
-    "dns" -> R.string.ui_fallback_dns
+    "dns" -> R.string.dns_settings_title
     "privacy" -> R.string.ui_privacy_security
     "backup" -> R.string.ui_settings_backup
     "appearance" -> R.string.ui_appearance
@@ -265,11 +267,14 @@ fun SettingsDetailScreen(page: String, ui: MainUiState, viewModel: MainViewModel
                         "proxy-egress" -> EgressCard(ui, viewModel)
                         "direct-egress" -> DirectEgressCard(ui, viewModel, showPriority = false)
                         "priority" -> com.mzstd.hxmyproxy.ui.dashboard.EgressPriorityList(ui, viewModel)
-                        "dns" -> DohCard(ui, viewModel)
+                        "dns" -> {
+                            DnsConcurrencyCard(ui.settings.maxConcurrentDnsQueries, viewModel::setMaxConcurrentDnsQueries)
+                            DohCard(ui, viewModel)
+                        }
                         "privacy" -> PrivacyCard(ui, viewModel)
                         "backup" -> BackupCard(viewModel)
                         "appearance" -> GeneralCard(ui.settings.language, ui.settings.themeMode, viewModel, Modifier.fillMaxWidth())
-                        "performance" -> PresetCard(ui.settings.preset, ui.settings.limits, viewModel, Modifier.fillMaxWidth())
+                        "performance" -> PresetCard(ui.settings.preset, ui.settings.limits, ui.settings.keepPushConnections, viewModel, Modifier.fillMaxWidth())
                         "navigation" -> NavEditCard(ui.settings.hiddenTabs, viewModel::setTabHidden)
                         "about" -> AboutCard()
                     }
@@ -398,7 +403,8 @@ private fun ProtoPortsCard(ui: MainUiState, viewModel: MainViewModel, showHeadin
             badge = { ProtoBadge(ProxyProtocol.SOCKS5) },
             name = stringResource(R.string.proto_socks),
             tag = "SOCKS5",
-            sub = stringResource(R.string.proto_socks_sub),
+            sub = if (!s.socksEnabled && s.httpEnabled && ui.share.diagnostics.httpBoundPort == s.httpPort)
+                stringResource(R.string.socks_disabled_use_http, s.httpPort) else stringResource(R.string.proto_socks_sub),
             checked = s.socksEnabled,
             onToggle = viewModel::setSocksEnabled,
             port = s.socksPort,
@@ -423,6 +429,46 @@ private fun ProtoPortsCard(ui: MainUiState, viewModel: MainViewModel, showHeadin
         Text(stringResource(R.string.ui_ports_client_hint), style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 4.dp))
       }
+    }
+}
+
+@Composable
+private fun DnsConcurrencyCard(value: Int, onSave: (Int) -> Unit) {
+    var input by rememberSaveable(value) { mutableStateOf(value.toString()) }
+    val range = ProxySettings.DNS_CONCURRENCY_RANGE
+    val default = ProxySettings.DEFAULT_DNS_CONCURRENCY
+    val parsed = input.toIntOrNull()
+    val valid = parsed != null && parsed in range
+    val focus = LocalFocusManager.current
+    fun save() {
+        if (parsed != null && parsed in range) {
+            input = parsed.toString()
+            onSave(parsed)
+            focus.clearFocus()
+        }
+    }
+    BentoCard(tier = CardTier.Default, contentPadding = 16.dp, spacing = 8.dp) {
+        Text(stringResource(R.string.system_dns), style = MaterialTheme.typography.titleMedium)
+        Text(stringResource(R.string.dns_concurrency_hint), style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant)
+        OutlinedTextField(
+            value = input, onValueChange = { input = it },
+            modifier = Modifier.fillMaxWidth().testTag("settings_dns_limit_input"),
+            label = { Text(stringResource(R.string.dns_concurrency_label)) },
+            supportingText = { Text(stringResource(R.string.dns_concurrency_range, range.first, range.last, default)) },
+            singleLine = true, isError = !valid,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
+            keyboardActions = KeyboardActions(onDone = { save() }),
+        )
+        FlowRow(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+            TextButton(enabled = value != default || input != default.toString(),
+                modifier = Modifier.testTag("settings_dns_limit_reset"),
+                onClick = { input = default.toString(); onSave(default); focus.clearFocus() }) {
+                Text(stringResource(R.string.dns_concurrency_reset, default))
+            }
+            TextButton(onClick = { save() }, enabled = valid && input != value.toString(),
+                modifier = Modifier.testTag("settings_dns_limit_save")) { Text(stringResource(R.string.save)) }
+        }
     }
 }
 
@@ -745,6 +791,7 @@ private fun PrivacyCard(ui: MainUiState, viewModel: MainViewModel) {
 private fun PresetCard(
     preset: PerformancePreset,
     limits: ConnectionLimits,
+    keepPushConnections: Boolean,
     viewModel: MainViewModel,
     modifier: Modifier = Modifier,
 ) {
@@ -824,6 +871,9 @@ private fun PresetCard(
                 pair.forEach { (k, v) -> SpecItem(k, v, Modifier.weight(1f)) }
             }
         }
+        LabeledSwitchRow(title = stringResource(R.string.keep_push_connections),
+            subtitle = stringResource(R.string.keep_push_connections_summary), checked = keepPushConnections,
+            onCheckedChange = viewModel::setKeepPushConnections)
         if (preset == PerformancePreset.CUSTOM) {
             CustomLimits(limits, viewModel)
         }

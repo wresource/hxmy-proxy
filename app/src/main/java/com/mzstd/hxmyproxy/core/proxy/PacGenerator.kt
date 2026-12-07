@@ -16,22 +16,32 @@ import com.mzstd.hxmyproxy.core.model.ProxyProtocol
  * 那个名字从未被通告过 A 记录，客户端根本解析不到。纯函数，便于单测。
  */
 object PacGenerator {
-    fun generate(entries: List<ProxyEntry>, proxyLocalTargets: Boolean = false): String {
-        val socks = entries.filter { it.protocol == ProxyProtocol.SOCKS5 }
-        val http = entries.filter { it.protocol == ProxyProtocol.HTTP }
-        val tokens = ArrayList<String>()
-        // ① HTTP 代理(具体 IP)——iOS 与桌面都稳认 PROXY，放最前。
-        http.forEach { tokens.add("PROXY ${it.ipEndpoint}") }
-        // ② SOCKS(具体 IP)——桌面用 SOCKS5；iOS 的 CFNetwork 把裸 SOCKS 当 SOCKS5，两条都给。
-        socks.forEach { tokens.add("SOCKS5 ${it.ipEndpoint}") }
-        socks.forEach { tokens.add("SOCKS ${it.ipEndpoint}") }
-        // ③ 兜底直连。
-        tokens.add("DIRECT")
+    fun generate(entries: List<ProxyEntry>, proxyLocalTargets: Boolean = false, localAddress: String? = null): String {
+        // For a multi-homed phone the address used to fetch this script has already worked
+        // for this client. Prefer it within each protocol, keeping every fallback and the LAN policy.
+        val reachable = localAddress?.substringBefore('%')
+        val ordered = if (reachable == null) entries else entries.sortedBy {
+            it.host.substringBefore('%') != reachable
+        }
+        val socks = ordered.filter { it.protocol == ProxyProtocol.SOCKS5 }
+        val http = ordered.filter { it.protocol == ProxyProtocol.HTTP }
+        val web = http.map { "PROXY ${it.ipEndpoint}" }
+        // Keep both spellings: different PAC engines accept different SOCKS tokens.
+        val streams = socks.map { "SOCKS5 ${it.ipEndpoint}" } + socks.map { "SOCKS ${it.ipEndpoint}" }
+        val webOrder = (web + streams + "DIRECT").joinToString("; ")
         if (entries.isEmpty()) return "function FindProxyForURL(url, host) { return \"DIRECT\"; }\n"
-        return localTargetFunctions + "\nfunction FindProxyForURL(url, host) {\n" +
-            "  var kind = hxmyLocalKind(host);\n" +
-            "  if (kind === 1 || (kind === 2 && !$proxyLocalTargets)) return \"DIRECT\";\n" +
-            "  return \"${tokens.joinToString("; ")}\";\n}\n"
+        return buildString {
+            append(localTargetFunctions)
+            append("\nfunction FindProxyForURL(url, host) {\n  var kind = hxmyLocalKind(host);\n")
+            append("  if (kind === 1 || (kind === 2 && !$proxyLocalTargets)) return \"DIRECT\";\n")
+            if (web.isNotEmpty() && streams.isNotEmpty()) {
+                // Clients consulting PAC for mail/file transfer may require a raw TCP stream.
+                // A Gmail web URL is HTTPS and uses the ordinary web order.
+                val streamOrder = (streams + web + "DIRECT").joinToString("; ")
+                append("  if (/^(imap|imaps|smtp|smtps|submission|submissions|pop|pop3|pop3s|ftp|ftps):/i.test(url)) return \"$streamOrder\";\n")
+            }
+            append("  return \"$webOrder\";\n}\n")
+        }
     }
 
     // ES5 only: works in platform PAC engines without DNS lookups or isInNetEx.

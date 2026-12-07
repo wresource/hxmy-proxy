@@ -62,8 +62,14 @@ class NioRelayReactor(
         trace: RequestTrace? = null,
         onTraffic: (Long, Long) -> Unit,
     ) {
+        relay(client, upstream, bufferBytes, idleMillis, idleMillis, host, trace, onTraffic)
+    }
+
+    internal suspend fun relay(client: SocketChannel, upstream: SocketChannel, bufferBytes: Int,
+                               idleMillis: Int, quietIdleMillis: Int, host: String?, trace: RequestTrace?,
+                               onTraffic: (Long, Long) -> Unit, initialClientBytes: ByteArray? = null) {
         val worker = aliveWorkerAt((rr.getAndIncrement() and Int.MAX_VALUE) % workers.size)
-        worker.relay(client, upstream, bufferBytes, idleMillis.toLong(), host, trace, onTraffic)
+        worker.relay(client, upstream, bufferBytes, idleMillis.toLong(), quietIdleMillis.toLong(), host, trace, onTraffic, initialClientBytes)
     }
 
     /** 各槽位上次重启时刻（ms）；冷却期内不再重建，防持续性崩溃源把重启变成风暴。 */
@@ -175,6 +181,7 @@ private class SelectorWorker(name: String, private val sweepMs: Long) {
         upstream: SocketChannel,
         bufferBytes: Int,
         idleMs: Long,
+        quietMs: Long,
         /**
          * 目标域名与请求追踪。**没有这两个，隧道结束时答不出「结束的是谁」** ——
          * 早期只记聚合计数，于是一条被回收的隧道究竟是长思考的 API 请求
@@ -183,8 +190,9 @@ private class SelectorWorker(name: String, private val sweepMs: Long) {
         host: String? = null,
         trace: RequestTrace? = null,
         onTraffic: (Long, Long) -> Unit,
+        initialClientBytes: ByteArray?,
     ) = suspendCancellableCoroutine<Unit> { cont ->
-        val tunnel = Tunnel(client, upstream, bufferBytes, idleMs, host, trace, onTraffic, cont)
+        val tunnel = Tunnel(client, upstream, bufferBytes, idleMs, quietMs, host, trace, onTraffic, cont)
         // 取消（协程取消 / ProxyServer.stop 级联）→ 投递到 selector 线程拆隧道。
         cont.invokeOnCancellation {
             tunnel.markClosing("cancelled")
@@ -193,7 +201,7 @@ private class SelectorWorker(name: String, private val sweepMs: Long) {
         // 注册必须在 selector 线程（register 与 select 互斥，跨线程直接 register 会卡死）。
         enqueue {
             try {
-                tunnel.register(selector)
+                tunnel.register(selector, initialClientBytes)
                 tunnels.add(tunnel)
             } catch (e: Throwable) {
                 tunnel.failure("register-error", "register", null, e)
@@ -379,7 +387,8 @@ private class Tunnel(
     client: SocketChannel,
     upstream: SocketChannel,
     bufferBytes: Int,
-    private val idleMs: Long,
+    private val baseIdleMs: Long,
+    private val quietMs: Long,
     private val host: String?,
     private val trace: RequestTrace?,
     onTraffic: (Long, Long) -> Unit,
@@ -421,11 +430,16 @@ private class Tunnel(
         uCtx.tunnel = this; uCtx.asSrc = down; uCtx.asDst = up
     }
 
-    /** 在 selector 线程注册两 channel（初始都想读）。 */
-    fun register(selector: Selector) {
+    /** Deliver any bytes read with the CONNECT headers through normal backpressure/accounting. */
+    fun register(selector: Selector, initialClientBytes: ByteArray?) {
         runCatching { trace?.relayStarted(cCtx.channel.socket(), uCtx.channel.socket()) }
-        cCtx.key = cCtx.channel.register(selector, SelectionKey.OP_READ, cCtx)
-        uCtx.key = uCtx.channel.register(selector, SelectionKey.OP_READ, uCtx)
+        if (initialClientBytes != null && initialClientBytes.isNotEmpty()) {
+            up.buf.put(initialClientBytes)
+            up.buf.flip()
+            up.draining = true
+        }
+        cCtx.key = cCtx.channel.register(selector, if (up.draining) 0 else SelectionKey.OP_READ, cCtx)
+        uCtx.key = uCtx.channel.register(selector, SelectionKey.OP_READ or (if (up.draining) SelectionKey.OP_WRITE else 0), uCtx)
     }
 
     fun onReadable(ctx: ChannelCtx, w: SelectorWorker) {
@@ -486,6 +500,9 @@ private class Tunnel(
         w.rebuildInterest(pipe.dst)
         if (up.done && down.done) { markClosing("eof"); close(w) }
     }
+
+    private val idleMs get() = if (quietMs != baseIdleMs && upBytes > 0 && downBytes > 0 &&
+        !up.srcEof && !down.srcEof && !up.draining && !down.draining) quietMs else baseIdleMs
 
     fun idleExpired(now: Long): Boolean = idleMs > 0 && (now - lastActivity) > idleMs * 1_000_000L
 

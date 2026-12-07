@@ -189,7 +189,7 @@ class DirectDualStackTest {
         }
     }
 
-    private fun controlledSockets(answers: List<InetAddress>, working: InetAddress?,
+    private fun controlledSockets(answers: List<InetAddress>, working: () -> InetAddress?,
                                   opened: MutableList<Socket>, attempts: MutableList<Pair<InetAddress, Long>>): OutboundConnector {
         val factory = mockk<SocketFactory>()
         every { physical.socketFactory } returns factory
@@ -202,7 +202,7 @@ class DirectDualStackTest {
                 override fun connect(endpoint: SocketAddress?, timeout: Int) {
                     val address = (endpoint as InetSocketAddress).address
                     attempts.add(address to System.nanoTime())
-                    if (address != working) {
+                    if (address != working()) {
                         check(closeSignal.await(3, TimeUnit.SECONDS)) { "Losing attempt was not cancelled" }
                         throw SocketException("owned attempt closed")
                     }
@@ -219,7 +219,7 @@ class DirectDualStackTest {
     @Test(timeout = 10000) fun silentFirstFamilyStartsOtherFamilyWithoutWaitingItsTimeout() = runBlocking {
         val opened = Collections.synchronizedList(mutableListOf<Socket>())
         val attempts = Collections.synchronizedList(mutableListOf<Pair<InetAddress, Long>>())
-        val c = controlledSockets(listOf(v6, v4), v4, opened, attempts)
+        val c = controlledSockets(listOf(v6, v4), { v4 }, opened, attempts)
         try {
             withTimeout(2000) { c.connect("silent-v6.example", 443, true) }.use { assertEquals(v4, it.inetAddress) }
             assertEquals(listOf(v6, v4), attempts.map { it.first })
@@ -232,7 +232,7 @@ class DirectDualStackTest {
     @Test(timeout = 10000) fun cancellationClosesBothDirectFamilies() = runBlocking {
         val opened = Collections.synchronizedList(mutableListOf<Socket>())
         val attempts = Collections.synchronizedList(mutableListOf<Pair<InetAddress, Long>>())
-        val c = controlledSockets(listOf(v6, v4), null, opened, attempts)
+        val c = controlledSockets(listOf(v6, v4), { null }, opened, attempts)
         try {
             val failure = runCatching { withTimeout(700) { c.connect("cancel-dual.example", 443, true) } }.exceptionOrNull()
             assertTrue(failure is TimeoutCancellationException)
@@ -246,7 +246,7 @@ class DirectDualStackTest {
         val six = (1..8).map { InetAddress.getByName("2001:db8::$it") }
         val opened = Collections.synchronizedList(mutableListOf<Socket>())
         val attempts = Collections.synchronizedList(mutableListOf<Pair<InetAddress, Long>>())
-        val c = controlledSockets(six + four, four[4], opened, attempts)
+        val c = controlledSockets(six + four, { four[4] }, opened, attempts)
         try {
             withTimeout(2500) { c.connect("fifth-v4-rescue.example", 443, true) }.use { assertEquals(four[4], it.inetAddress) }
             assertEquals(6, attempts.size)
@@ -258,11 +258,39 @@ class DirectDualStackTest {
         val six = (1..8).map { InetAddress.getByName("2001:db8::$it") }
         val opened = Collections.synchronizedList(mutableListOf<Socket>())
         val attempts = Collections.synchronizedList(mutableListOf<Pair<InetAddress, Long>>())
-        val c = controlledSockets(six + v4, six[1], opened, attempts)
+        val c = controlledSockets(six + v4, { six[1] }, opened, attempts)
         try {
             withTimeout(2000) { c.connect("second-v6-rescue.example", 443, true) }.use { assertEquals(six[1], it.inetAddress) }
             assertEquals(listOf(six[0], v4, six[1]), attempts.map { it.first })
             assertTrue(opened.all { it.isClosed })
         } finally { c.cancelPendingDns(); opened.forEach { it.close() } }
+    }
+
+    @Test(timeout = 15000) fun rememberedPeerStillRacesTheOtherDirectFamilySecond() = runBlocking {
+        val otherFour = InetAddress.getByName("192.0.2.2")
+        val otherSix = InetAddress.getByName("2001:db8::2")
+        for (firstFamily in listOf(listOf(v6, otherSix), listOf(v4, otherFour))) {
+            val otherFamily = if (firstFamily.first() == v4) listOf(v6, otherSix) else listOf(v4, otherFour)
+            val opened = Collections.synchronizedList(mutableListOf<Socket>())
+            val attempts = Collections.synchronizedList(mutableListOf<Pair<InetAddress, Long>>())
+            var working = firstFamily.last()
+            val c = controlledSockets(firstFamily + otherFamily, { working }, opened, attempts)
+            suspend fun dial() = c.connect("changing-route.example", 443, bypassVpn = true).use {
+                assertEquals(working, it.inetAddress)
+            }
+            try {
+                dial() // Learn a later address in the preferred family.
+                attempts.clear()
+                dial()
+                assertEquals(listOf(working), attempts.map { it.first })
+                working = otherFamily.first()
+                attempts.clear()
+                dial()
+                val elapsed = (attempts.last().second - attempts.first().second) / 1_000_000
+                println("DIRECT changed family: ${attempts.map { it.first.hostAddress }} in ${elapsed}ms")
+                assertEquals(listOf(firstFamily.last(), working), attempts.map { it.first })
+                assertTrue(opened.all { it.isClosed })
+            } finally { c.cancelPendingDns(); opened.forEach { it.close() } }
+        }
     }
 }

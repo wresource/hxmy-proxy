@@ -2,13 +2,24 @@ package com.mzstd.hxmyproxy.core.proxy
 
 /** A connection is idle only when neither direction makes progress. The timeout claim
  * shares the progress lock, so a stale reader timeout cannot close a newly active flow. */
-internal class RelayIdleClock(private val limitMs: Int) {
+internal class RelayIdleClock(private val baseMs: Int, private val quietMs: Int = baseMs) {
+    private var halfClosed = false
+    private var writes = 0
+    private var readUp = false
+    private var readDown = false
+    private val limitMs get() = if (!halfClosed && writes == 0 && readUp && readDown) quietMs else baseMs
+    fun halfClosed() = synchronized(lock) { halfClosed = true }
+    fun beginWrite() { if (baseMs != quietMs) synchronized(lock) { writes++ } }
+    fun endWrite() { if (baseMs != quietMs) synchronized(lock) { writes-- } }
     private val lock = Any()
     private var last = System.nanoTime()
     private var expired = false
     private val activity = LongArray(4) { last }
     fun progress(direction: Int) = synchronized(lock) {
-        if (!expired) { last = System.nanoTime(); activity[direction] = last }
+        if (!expired) {
+            last = System.nanoTime(); activity[direction] = last
+            if (direction == 0) readUp = true else if (direction == 2) readDown = true
+        }
     }
     fun remainingMs(): Long = synchronized(lock) {
         if (limitMs <= 0) Long.MAX_VALUE else

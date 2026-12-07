@@ -26,7 +26,8 @@
     <string name="ui_data_flow_title">数据如何使用</string>
     <string name="ui_data_flow_body">设置、规则、最近修改和诊断日志保存在本机。应用没有账号或使用统计 SDK。\n\n代理流量会到达客户端请求的目标。系统 DNS 使用对应网络；开启备用 DNS 时，可能通过 HTTPS 查询 Google、Cloudflare、阿里或腾讯解析服务。订阅和诊断检查会连接各自的服务。\n\n导出的设置可能包含规则与域名历史，导出的日志可能包含域名和客户端 IP。设置备份不包含代理密码。分享前请检查内容；最近修改可在“最近规则修改”中清除。</string>
     <string name="ui_more_actions">更多操作</string>
-    <string name="ui_quick_rule_saved">规则已保存，请回客户端用新连接重试。</string>
+    <string name="ui_quick_rule_saved">规则已保存，生效后会断开需要换路的连接。</string>
+    <string name="ui_rule_connection_ended">规则变更已关闭此连接，客户端可按新规则重新连接。</string>
     <string name="ui_rule_changes">最近规则修改</string>
     <string name="ui_manual_overrides">手动覆盖</string>
     <string name="ui_protocol_summary">HTTP %1$d · SOCKS5 %2$d · PAC %3$d</string>
@@ -66,7 +67,13 @@
     <string name="ui_explain_connected">已与上游建立连接，这不代表网页已经成功加载。</string>
     <string name="ui_explain_pending">请结合记录阶段与客户端重试验证结果，缺少记录不代表没有发生请求。</string>
     <string name="ui_explain_relayed">这条连接已结束，期间有数据传输。页面结果仍需在客户端确认。</string>
-    <string name="ui_fallback_dns">备用 DNS</string>
+    <string name="dns_settings_title">DNS</string>
+    <string name="dns_settings_summary">最多 %1$d 个并发查询 · DoH %2$s</string>
+    <string name="system_dns">系统 DNS</string>
+    <string name="dns_concurrency_label">并发查询上限</string>
+    <string name="dns_concurrency_hint">所有接入设备共用这个上限。调高后可以同时解析更多域名。</string>
+    <string name="dns_concurrency_range">%1$d–%2$d · 默认 %3$d</string>
+    <string name="dns_concurrency_reset">恢复为 %1$d</string>
     <string name="ui_full_domain_hint">进入独立页面搜索、排序和查看完整保留列表</string>
     <string name="ui_invalid_domain">请输入有效域名、网址、IP 地址或 CIDR。</string>
     <string name="ui_link_quality">链路质量</string>
@@ -94,9 +101,9 @@
     <string name="ui_request_pending">处理中</string>
     <string name="ui_revert_conflict">该规则后来又被修改，或恢复失败，请检查当前设置。</string>
     <string name="ui_revert_rule">恢复修改前</string>
-    <string name="ui_reverted">已恢复，请用新连接验证。</string>
+    <string name="ui_reverted">规则已恢复。</string>
     <string name="ui_rule_blocked">规则拦截</string>
-    <string name="ui_rule_changes_hint">最近 20 次快捷修改保存在本机，重启后仍可查看。恢复只影响对应目标，并保护后来的修改。修改后请用新连接验证。</string>
+    <string name="ui_rule_changes_hint">本机保留最近 20 次快捷修改。恢复某次修改时会保留后续更改。</string>
     <string name="ui_rule_changed_later">后续修改已生效，暂不能用此记录恢复。</string>
     <string name="ui_clear_rule_history">清除修改记录</string>
     <string name="ui_clear_rule_history_confirm">删除已保存的修改记录？当前规则会保持不变。</string>
